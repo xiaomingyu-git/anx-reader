@@ -106,6 +106,49 @@ final class ResolvedCfiNode {
   final bool after;
 }
 
+final class _IndexedParent {
+  const _IndexedParent({
+    required this.nodeToIndex,
+    required this.textPrefixLen,
+  });
+
+  final Map<XmlNode, int> nodeToIndex;
+  final Map<XmlNode, int> textPrefixLen;
+}
+
+/// Per-document identity cache that turns repeated [EpubCfiBuilder.nodeToParts]
+/// / [EpubCfiBuilder.buildRangeFromNodes] calls from O(N^2) into O(1) per node.
+/// Critical for giant single-chapter EPUBs (e.g. 4.6 MB / 45,000 sentences).
+final class CfiIndexCache {
+  final Map<XmlEl, _IndexedParent> _parents =
+      Map<XmlEl, _IndexedParent>.identity();
+
+  _IndexedParent _get(XmlEl parent, {CfiNodeFilter? filter}) {
+    return _parents.putIfAbsent(parent, () {
+      final indexed = EpubCfiBuilder.indexChildNodes(parent, filter: filter);
+      final nodeToIndex = Map<XmlNode, int>.identity();
+      final textPrefixLen = Map<XmlNode, int>.identity();
+      for (var i = 0; i < indexed.length; i++) {
+        final entry = indexed[i];
+        if (entry is XmlNode) {
+          nodeToIndex[entry] = i;
+        } else if (entry is List<XmlNode>) {
+          var sum = 0;
+          for (final piece in entry) {
+            nodeToIndex[piece] = i;
+            textPrefixLen[piece] = sum;
+            sum += piece.textContent.length;
+          }
+        }
+      }
+      return _IndexedParent(
+        nodeToIndex: nodeToIndex,
+        textPrefixLen: textPrefixLen,
+      );
+    });
+  }
+}
+
 /// Pure-Dart port of `assets/foliate-js/src/epubcfi.js` for consistent spine
 /// steps, DOM path construction, range CFIs, parsing, collapsing, and ordering.
 class EpubCfiBuilder {
@@ -228,32 +271,45 @@ class EpubCfiBuilder {
     int? offset,
     XmlEl? root,
     CfiNodeFilter? filter,
+    CfiIndexCache? indexCache,
   }) {
     final parent = node.parentNode;
     if (parent == null) return const [];
 
     final effectiveRoot = root ?? _findRoot(parent);
-    final indexed = indexChildNodes(parent, filter: filter);
-    final index = indexed.indexWhere((entry) {
-      if (entry is List<XmlNode>) {
-        return entry.any((n) => identical(n, node));
-      }
-      return identical(entry, node);
-    });
-
+    final int index;
     var adjustedOffset = offset;
-    if (index >= 0) {
-      final chunk = indexed[index];
-      if (chunk is List<XmlNode> && offset != null) {
-        var sum = 0;
-        for (final piece in chunk) {
-          if (identical(piece, node)) {
-            sum += offset;
-            break;
-          }
-          sum += piece.textContent.length;
+    if (indexCache != null) {
+      final cached = indexCache._get(parent, filter: filter);
+      index = cached.nodeToIndex[node] ?? -1;
+      if (index >= 0 && offset != null) {
+        final prefix = cached.textPrefixLen[node];
+        if (prefix != null) {
+          adjustedOffset = prefix + offset;
         }
-        adjustedOffset = sum;
+      }
+    } else {
+      final indexed = indexChildNodes(parent, filter: filter);
+      index = indexed.indexWhere((entry) {
+        if (entry is List<XmlNode>) {
+          return entry.any((n) => identical(n, node));
+        }
+        return identical(entry, node);
+      });
+
+      if (index >= 0) {
+        final chunk = indexed[index];
+        if (chunk is List<XmlNode> && offset != null) {
+          var sum = 0;
+          for (final piece in chunk) {
+            if (identical(piece, node)) {
+              sum += offset;
+              break;
+            }
+            sum += piece.textContent.length;
+          }
+          adjustedOffset = sum;
+        }
       }
     }
 
@@ -262,7 +318,12 @@ class EpubCfiBuilder {
     final chain = identical(parent, effectiveRoot)
         ? <CfiPart>[part]
         : [
-            ...nodeToParts(parent, root: effectiveRoot, filter: filter),
+            ...nodeToParts(
+              parent,
+              root: effectiveRoot,
+              filter: filter,
+              indexCache: indexCache,
+            ),
             part,
           ];
     return chain.where((p) => p.index != -1).toList();
@@ -299,12 +360,14 @@ class EpubCfiBuilder {
     int? spineIndex,
     XmlEl? root,
     CfiNodeFilter? filter,
+    CfiIndexCache? indexCache,
   }) {
     final startParts = nodeToParts(
       start.node,
       offset: start.offset,
       root: root,
       filter: filter,
+      indexCache: indexCache,
     );
     if (identical(start.node, end.node) && start.offset == end.offset) {
       final local = serialize(ParsedCfi.path([startParts]));
@@ -321,6 +384,7 @@ class EpubCfiBuilder {
       offset: end.offset,
       root: root,
       filter: filter,
+      indexCache: indexCache,
     );
     final rangeCfi = buildRange(
       serialize(ParsedCfi.path([startParts])),

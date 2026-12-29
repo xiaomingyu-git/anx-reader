@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:anx_reader/config/shared_preference_provider.dart';
@@ -354,14 +355,36 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
     final chapter = await _engine.readChapter(widget.bookRef, spineIndex);
     final format = widget.bookRef.format ?? detectBookFormat(widget.bookRef.path);
-    final doc = NativeChapterDocument.fromMarkup(
-      spineIndex: spineIndex,
-      title: chapter.title,
-      href: chapter.href,
-      rawMarkup: chapter.rawMarkup,
-      fallbackPlainText: chapter.plainText,
-      preferHtml: format == BookFormat.mobi,
-    );
+    final preferHtml = format == BookFormat.mobi;
+    final rawMarkup = chapter.rawMarkup;
+    final title = chapter.title;
+    final href = chapter.href;
+    final plainText = chapter.plainText;
+
+    // Offload giant chapters (> 150 KB, e.g. 4.6 MB single-chapter TXT->EPUB)
+    // to a background Isolate so page turns into them never stutter the UI.
+    final NativeChapterDocument doc;
+    if (rawMarkup.length > 150000) {
+      doc = await Isolate.run(
+        () => NativeChapterDocument.fromMarkup(
+          spineIndex: spineIndex,
+          title: title,
+          href: href,
+          rawMarkup: rawMarkup,
+          fallbackPlainText: plainText,
+          preferHtml: preferHtml,
+        ),
+      );
+    } else {
+      doc = NativeChapterDocument.fromMarkup(
+        spineIndex: spineIndex,
+        title: title,
+        href: href,
+        rawMarkup: rawMarkup,
+        fallbackPlainText: plainText,
+        preferHtml: preferHtml,
+      );
+    }
     _chapterDocs[spineIndex] = doc;
     _resolveAnnotationsForChapter(spineIndex, doc);
     // Keep at most 4 chapter documents in memory.

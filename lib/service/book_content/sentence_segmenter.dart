@@ -153,6 +153,7 @@ class SentenceSegmenter {
             : EpubCfiBuilder.fromSpineIndex(spineIndex);
 
     final units = <TtsSentenceUnit>[];
+    final cfiCache = CfiIndexCache();
     var sentenceIndex = 0;
     var charOffset = 0;
 
@@ -176,6 +177,7 @@ class SentenceSegmenter {
               CfiEndpoint(node: endPos.node, offset: endPos.offset),
               spineCfi: effectiveSpineCfi,
               root: root,
+              indexCache: cfiCache,
             );
           }
 
