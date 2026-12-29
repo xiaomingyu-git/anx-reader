@@ -219,12 +219,8 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
   // Text selection & raw pointer tracking (bypasses gesture-arena conflict
   // between SelectionArea mouse-drag selection and tap/swipe page turning).
-  // Separate SelectionAreas per column prevent 2-column mouse drags from
-  // bleeding selection into the adjacent column.
-  final FocusNode _leftSelectionFocusNode = FocusNode();
-  final FocusNode _rightSelectionFocusNode = FocusNode();
+  final FocusNode _selectionFocusNode = FocusNode();
   String _selectedPlainText = '';
-  int _selectedColumnIndex = 0;
   int? _activePointerId;
   PointerDeviceKind? _pointerDownKind;
   Offset? _pointerDownGlobal;
@@ -271,8 +267,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     _bgPaginateTimer?.cancel();
     widget.controller._detach(this);
     _turnAnim.dispose();
-    _leftSelectionFocusNode.dispose();
-    _rightSelectionFocusNode.dispose();
+    _selectionFocusNode.dispose();
     super.dispose();
   }
 
@@ -856,11 +851,8 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
   void clearSelection() {
     _selectedPlainText = '';
-    if (_leftSelectionFocusNode.hasFocus) {
-      _leftSelectionFocusNode.unfocus();
-    }
-    if (_rightSelectionFocusNode.hasFocus) {
-      _rightSelectionFocusNode.unfocus();
+    if (_selectionFocusNode.hasFocus) {
+      _selectionFocusNode.unfocus();
     }
   }
 
@@ -933,15 +925,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
         continue;
       }
 
-      var found = (cfiStartHint != null &&
-              cfiEndHint != null &&
-              cfiEndHint > cfiStartHint &&
-              cfiStartHint >= 0 &&
-              cfiEndHint <= doc.totalChars)
-          ? _verifyExactDocRange(doc, cfiStartHint, cfiEndHint, content)
-          : null;
-
-      found ??= content.isNotEmpty
+      var found = content.isNotEmpty
           ? _findTextOffsetInDoc(
               doc,
               content,
@@ -1044,82 +1028,6 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     return paraText.substring(ctxStart, ctxEnd);
   }
 
-  (int, int)? _verifyExactDocRange(
-    NativeChapterDocument doc,
-    int start,
-    int end,
-    String expectedContent,
-  ) {
-    if (expectedContent.isEmpty) return (start, end);
-    final normExpected =
-        expectedContent.replaceAll(RegExp(r'\s+'), '').toLowerCase();
-    if (normExpected.isEmpty) return (start, end);
-
-    final buf = StringBuffer();
-    final startIdx = doc.paragraphIndexForOffset(start);
-    final endIdx = doc.paragraphIndexForOffset(math.max(start, end - 1));
-    for (var i = startIdx; i <= endIdx && i < doc.paragraphs.length; i++) {
-      final p = doc.paragraphs[i];
-      if (p.endOffset <= start || p.startOffset >= end) continue;
-      final ls = (start - p.startOffset).clamp(0, p.text.length);
-      final le = (end - p.startOffset).clamp(ls, p.text.length);
-      if (le > ls) {
-        buf.write(p.text.substring(ls, le));
-      }
-    }
-    final normActual =
-        buf.toString().replaceAll(RegExp(r'\s+'), '').toLowerCase();
-    return normActual == normExpected ? (start, end) : null;
-  }
-
-  (int, int)? _findTextOffsetInSegments(
-    List<NativePageSegment> segments,
-    String needle,
-  ) {
-    final cleaned = needle.replaceAll('\u3000', '').trim();
-    if (cleaned.isEmpty || segments.isEmpty) return null;
-
-    if (cleaned.contains('\n')) {
-      final lines = cleaned
-          .split(RegExp(r'\r?\n'))
-          .map((l) => l.trim())
-          .where((l) => l.isNotEmpty)
-          .toList();
-      if (lines.length >= 2) {
-        final firstLower = lines.first.toLowerCase();
-        final lastLower = lines.last.toLowerCase();
-        for (var i = 0; i < segments.length; i++) {
-          final sFirst = segments[i];
-          final firstHit = sFirst.text.toLowerCase().indexOf(firstLower);
-          if (firstHit < 0) continue;
-          for (var j = i; j < segments.length; j++) {
-            final sLast = segments[j];
-            final searchFrom = j == i ? firstHit + lines.first.length : 0;
-            if (searchFrom > sLast.text.length) continue;
-            final lastHit =
-                sLast.text.toLowerCase().indexOf(lastLower, searchFrom);
-            if (lastHit >= 0) {
-              return (
-                sFirst.globalStart + firstHit,
-                sLast.globalStart + lastHit + lines.last.length,
-              );
-            }
-          }
-        }
-      }
-    }
-
-    final lowerNeedle = cleaned.toLowerCase();
-    for (final seg in segments) {
-      final hit = seg.text.toLowerCase().indexOf(lowerNeedle);
-      if (hit >= 0) {
-        final start = seg.globalStart + hit;
-        return (start, start + cleaned.length);
-      }
-    }
-    return null;
-  }
-
   void _emitCurrentSelectionIfReady() {
     final raw = _selectedPlainText.replaceAll('\u3000', '').trim();
     if (raw.isEmpty) return;
@@ -1127,21 +1035,12 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     final doc = _chapterDocs[_currentSpineIndex];
     if (spread == null || doc == null) return;
 
-    // Scope lookup strictly to the column whose SelectionArea emitted the
-    // selection so duplicate words in the other column are never highlighted.
-    final bool isRightCol =
-        _columnCount >= 2 && _selectedColumnIndex == 1 && spread.right != null;
-    final primarySlice = isRightCol ? spread.right! : spread.left;
-    final primarySegments = primarySlice.segments;
-    final hintOffset = primarySlice.startCharOffset;
-
-    final found = _findTextOffsetInSegments(primarySegments, raw) ??
-        _findTextOffsetInDoc(
-          doc,
-          raw,
-          hintOffset: hintOffset,
-        );
-    final start = found?.$1 ?? hintOffset;
+    final found = _findTextOffsetInDoc(
+      doc,
+      raw,
+      hintOffset: spread.startCharOffset,
+    );
+    final start = found?.$1 ?? spread.startCharOffset;
     final end = found?.$2 ?? math.min(doc.totalChars, start + raw.length);
     final spineStep = (_currentSpineIndex + 1) * 2;
     // Standard 2-comma EPUB range CFI: epubcfi(parent,start,end)
@@ -1305,33 +1204,15 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     }
 
     final lowerNeedle = cleaned.toLowerCase();
-    // Search near hint first for O(1) TTS/annotation alignment, picking the
-    // occurrence closest to hintOffset when the needle repeats in a paragraph.
+    // Search near hint first for O(1) TTS/annotation alignment.
     for (var delta = 0; delta < doc.paragraphs.length; delta++) {
       for (final sign in delta == 0 ? const [0] : const [1, -1]) {
         final idx = hintPara + sign * delta;
         if (idx < 0 || idx >= doc.paragraphs.length) continue;
         final p = doc.paragraphs[idx];
-        final lowerText = p.text.toLowerCase();
-        var bestHit = -1;
-        var bestDist = 1 << 30;
-        var searchFrom = 0;
-        while (true) {
-          final hit = lowerText.indexOf(lowerNeedle, searchFrom);
-          if (hit < 0) break;
-          if (hintOffset == null) {
-            bestHit = hit;
-            break;
-          }
-          final dist = (p.startOffset + hit - hintOffset).abs();
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestHit = hit;
-          }
-          searchFrom = hit + 1;
-        }
-        if (bestHit >= 0) {
-          final start = p.startOffset + bestHit;
+        final hit = p.text.toLowerCase().indexOf(lowerNeedle);
+        if (hit >= 0) {
+          final start = p.startOffset + hit;
           return (start, start + cleaned.length);
         }
       }
@@ -1605,35 +1486,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     }
   }
 
-  Widget _wrapColumnSelection({
-    required int columnIndex,
-    required bool interactive,
-    required Widget child,
-  }) {
-    if (!interactive) return child;
-    final focusNode =
-        columnIndex == 0 ? _leftSelectionFocusNode : _rightSelectionFocusNode;
-    return SelectionArea(
-      focusNode: focusNode,
-      contextMenuBuilder: (_, __) => const SizedBox.shrink(),
-      onSelectionChanged: (content) {
-        final text = content?.plainText ?? '';
-        if (text.isNotEmpty) {
-          _selectedColumnIndex = columnIndex;
-          _selectedPlainText = text;
-        } else if (_selectedColumnIndex == columnIndex) {
-          _selectedPlainText = '';
-        }
-      },
-      child: child,
-    );
-  }
-
-  Widget _buildSpreadSurface(
-    _RenderedSpread spread,
-    Size viewportSize, {
-    bool interactive = true,
-  }) {
+  Widget _buildSpreadSurface(_RenderedSpread spread, Size viewportSize) {
     final spec = _layoutSpec;
     if (spec == null) return ColoredBox(color: _bgColor);
 
@@ -1662,22 +1515,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                     SizedBox(
                       width: spec.columnWidth,
                       height: spec.columnHeight,
-                      child: _wrapColumnSelection(
-                        columnIndex: 0,
-                        interactive: interactive,
-                        child: NativePageColumn(
-                          slice: spread.left,
-                          spec: spec,
-                          textColor: _fgColor,
-                          backgroundColor: _bgColor,
-                          bookRef: widget.bookRef,
-                          engine: _engine,
-                          highlightRange: highlightRange,
-                          annotations: chapterAnnotations,
-                          onFootnoteTap: _handleFootnoteTap,
-                          onLinkTap: goToHref,
-                          onAnnotationTap: _handleAnnotationTap,
-                        ),
+                      child: NativePageColumn(
+                        slice: spread.left,
+                        spec: spec,
+                        textColor: _fgColor,
+                        backgroundColor: _bgColor,
+                        bookRef: widget.bookRef,
+                        engine: _engine,
+                        highlightRange: highlightRange,
+                        annotations: chapterAnnotations,
+                        onFootnoteTap: _handleFootnoteTap,
+                        onLinkTap: goToHref,
+                        onAnnotationTap: _handleAnnotationTap,
                       ),
                     ),
                     const SizedBox(width: columnGap),
@@ -1685,22 +1534,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                       width: spec.columnWidth,
                       height: spec.columnHeight,
                       child: spread.right != null
-                          ? _wrapColumnSelection(
-                              columnIndex: 1,
-                              interactive: interactive,
-                              child: NativePageColumn(
-                                slice: spread.right!,
-                                spec: spec,
-                                textColor: _fgColor,
-                                backgroundColor: _bgColor,
-                                bookRef: widget.bookRef,
-                                engine: _engine,
-                                highlightRange: highlightRange,
-                                annotations: chapterAnnotations,
-                                onFootnoteTap: _handleFootnoteTap,
-                                onLinkTap: goToHref,
-                                onAnnotationTap: _handleAnnotationTap,
-                              ),
+                          ? NativePageColumn(
+                              slice: spread.right!,
+                              spec: spec,
+                              textColor: _fgColor,
+                              backgroundColor: _bgColor,
+                              bookRef: widget.bookRef,
+                              engine: _engine,
+                              highlightRange: highlightRange,
+                              annotations: chapterAnnotations,
+                              onFootnoteTap: _handleFootnoteTap,
+                              onLinkTap: goToHref,
+                              onAnnotationTap: _handleAnnotationTap,
                             )
                           : const SizedBox.shrink(),
                     ),
@@ -1709,22 +1554,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
               : SizedBox(
                   width: spec.columnWidth,
                   height: spec.columnHeight,
-                  child: _wrapColumnSelection(
-                    columnIndex: 0,
-                    interactive: interactive,
-                    child: NativePageColumn(
-                      slice: spread.left,
-                      spec: spec,
-                      textColor: _fgColor,
-                      backgroundColor: _bgColor,
-                      bookRef: widget.bookRef,
-                      engine: _engine,
-                      highlightRange: highlightRange,
-                      annotations: chapterAnnotations,
-                      onFootnoteTap: _handleFootnoteTap,
-                      onLinkTap: goToHref,
-                      onAnnotationTap: _handleAnnotationTap,
-                    ),
+                  child: NativePageColumn(
+                    slice: spread.left,
+                    spec: spec,
+                    textColor: _fgColor,
+                    backgroundColor: _bgColor,
+                    bookRef: widget.bookRef,
+                    engine: _engine,
+                    highlightRange: highlightRange,
+                    annotations: chapterAnnotations,
+                    onFootnoteTap: _handleFootnoteTap,
+                    onLinkTap: goToHref,
+                    onAnnotationTap: _handleAnnotationTap,
                   ),
                 ),
         ),
@@ -1775,10 +1616,8 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     required double progress,
   }) {
     final w = size.width;
-    final outgoingWidget =
-        _buildSpreadSurface(outgoing, size, interactive: false);
-    final incomingWidget =
-        _buildSpreadSurface(incoming, size, interactive: false);
+    final outgoingWidget = _buildSpreadSurface(outgoing, size);
+    final incomingWidget = _buildSpreadSurface(incoming, size);
 
     if (_pageTurnStyle == PageTurn.cover || _pageTurnStyle == PageTurn.curl) {
       if (direction > 0) {
@@ -1889,9 +1728,16 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
           onPointerMove: _handlePointerMove,
           onPointerUp: (event) => _handlePointerUp(event, size),
           onPointerCancel: _handlePointerCancel,
-          child: ClipRect(
-            child: SizedBox.expand(
-              child: _buildAnimatedPages(size),
+          child: SelectionArea(
+            focusNode: _selectionFocusNode,
+            contextMenuBuilder: (_, __) => const SizedBox.shrink(),
+            onSelectionChanged: (content) {
+              _selectedPlainText = content?.plainText ?? '';
+            },
+            child: ClipRect(
+              child: SizedBox.expand(
+                child: _buildAnimatedPages(size),
+              ),
             ),
           ),
         );
