@@ -15,6 +15,26 @@ import 'package:anx_reader/widgets/reading_page/style_widget.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+Future<NativeChapterDocument> _parseChapterMarkupInIsolate({
+  required int spineIndex,
+  required String title,
+  required String href,
+  required String rawMarkup,
+  required String fallbackPlainText,
+  required bool preferHtml,
+}) {
+  return Isolate.run(
+    () => NativeChapterDocument.fromMarkup(
+      spineIndex: spineIndex,
+      title: title,
+      href: href,
+      rawMarkup: rawMarkup,
+      fallbackPlainText: fallbackPlainText,
+      preferHtml: preferHtml,
+    ),
+  );
+}
+
 /// Snapshot of the current reading position emitted by [NativeBookReaderView].
 class NativeReadingLocation {
   const NativeReadingLocation({
@@ -359,18 +379,16 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     final plainText = chapter.plainText;
 
     // Offload giant chapters (> 150 KB, e.g. 4.6 MB single-chapter TXT->EPUB)
-    // to a background Isolate so page turns into them never stutter the UI.
+    // via a top-level function so the Isolate closure never captures `this`.
     final NativeChapterDocument doc;
     if (rawMarkup.length > 150000) {
-      doc = await Isolate.run(
-        () => NativeChapterDocument.fromMarkup(
-          spineIndex: spineIndex,
-          title: title,
-          href: href,
-          rawMarkup: rawMarkup,
-          fallbackPlainText: plainText,
-          preferHtml: preferHtml,
-        ),
+      doc = await _parseChapterMarkupInIsolate(
+        spineIndex: spineIndex,
+        title: title,
+        href: href,
+        rawMarkup: rawMarkup,
+        fallbackPlainText: plainText,
+        preferHtml: preferHtml,
       );
     } else {
       doc = NativeChapterDocument.fromMarkup(
