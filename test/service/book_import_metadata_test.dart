@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:anx_reader/config/shared_preference_provider.dart';
 import 'package:anx_reader/models/book.dart';
@@ -530,6 +531,10 @@ class _ThrowingBookContentEngine implements BookContentEngine {
 
   @override
   Future<ChapterContent> readChapter(BookRef book, int spineIndex) =>
+      throw UnimplementedError();
+
+  @override
+  Future<Uint8List?> readResource(BookRef book, String href) =>
       throw UnimplementedError();
 
   @override

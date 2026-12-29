@@ -115,6 +115,7 @@ Future<void> showContextMenu(
 
   void onClose() {
     playerKey.webViewController?.execute('clearSelection()');
+    playerKey.clearNativeSelection();
     playerKey.removeOverlay();
     playerKey.restoreReaderFocus();
   }

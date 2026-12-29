@@ -99,8 +99,10 @@ class Fb2DocumentParser implements ParsedBookDocument {
     required this.spine,
     required List<String> sectionMarkups,
     required Map<String, int> idMap,
+    required Map<String, String> binaryBase64,
   })  : _sectionMarkups = sectionMarkups,
-        _idMap = idMap;
+        _idMap = idMap,
+        _binaryBase64 = binaryBase64;
 
   @override
   BookFormat get format => BookFormat.fb2;
@@ -116,6 +118,7 @@ class Fb2DocumentParser implements ParsedBookDocument {
 
   final List<String> _sectionMarkups;
   final Map<String, int> _idMap;
+  final Map<String, String> _binaryBase64;
 
   static Future<Fb2DocumentParser> open(String filePath) async {
     try {
@@ -409,13 +412,33 @@ class Fb2DocumentParser implements ParsedBookDocument {
       );
     }
 
+    final binaryBase64 = <String, String>{
+      for (final entry in binaries.entries)
+        entry.key: entry.value.textContent.replaceAll(RegExp(r'\s+'), ''),
+    };
+
     return Fb2DocumentParser._(
       metadata: metadata,
       toc: toc,
       spine: sections.map((s) => s.info).toList(),
       sectionMarkups: sections.map((s) => s.markup).toList(),
       idMap: idMap,
+      binaryBase64: binaryBase64,
     );
+  }
+
+  @override
+  Future<Uint8List?> readResource(String href) async {
+    final trimmed = href.trim();
+    if (trimmed.isEmpty) return null;
+    final key = trimmed.startsWith('#') ? trimmed.substring(1) : trimmed;
+    final encoded = _binaryBase64[key];
+    if (encoded == null || encoded.isEmpty) return null;
+    try {
+      return base64Decode(encoded);
+    } catch (_) {
+      return null;
+    }
   }
 
   @override

@@ -331,6 +331,15 @@ class EpubDocumentParser implements ParsedBookDocument {
   }
 
   @override
+  Future<Uint8List?> readResource(String href) async {
+    final clean = _stripFragment(href).split('?').first.trim();
+    if (clean.isEmpty) return null;
+    return _withArchive(filePath, (entries) {
+      return _readEntryBytes(entries, clean);
+    });
+  }
+
+  @override
   int? resolveHref(String href) {
     final normalized = _normalizeZipPath(_stripFragment(href));
     return _hrefToSpineIndex[normalized] ??

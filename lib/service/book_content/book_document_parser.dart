@@ -59,6 +59,7 @@ abstract interface class ParsedBookDocument {
   List<SpineSectionInfo> get spine;
 
   Future<RawChapterSection> readSection(int spineIndex);
+  Future<Uint8List?> readResource(String href);
   int? resolveHref(String href);
   Future<void> close();
 }

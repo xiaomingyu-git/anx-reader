@@ -2,12 +2,16 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:anx_reader/config/shared_preference_provider.dart';
+import 'package:anx_reader/models/book_note.dart';
 import 'package:anx_reader/models/book_style.dart';
 import 'package:anx_reader/models/toc_item.dart';
 import 'package:anx_reader/page/book_player/native_reader/native_chapter_paginator.dart';
+import 'package:anx_reader/page/book_player/native_reader/native_markup_parser.dart';
+import 'package:anx_reader/page/book_player/native_reader/native_page_widgets.dart';
 import 'package:anx_reader/service/book_content/book_content.dart';
 import 'package:anx_reader/utils/log/common.dart';
 import 'package:anx_reader/widgets/reading_page/style_widget.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 /// Snapshot of the current reading position emitted by [NativeBookReaderView].
@@ -95,6 +99,12 @@ class NativeBookReaderController {
 
   void clearHighlight() => _state?.clearHighlight();
 
+  void clearSelection() => _state?.clearSelection();
+
+  void setAnnotations(List<BookNote> notes) => _state?.setAnnotations(notes);
+  void addAnnotation(BookNote note) => _state?.addAnnotation(note);
+  void removeAnnotation(String cfi) => _state?.removeAnnotation(cfi);
+
   void updateStyle(BookStyle style) => _state?.updateStyle(style);
   void updateTheme({required Color backgroundColor, required Color textColor}) =>
       _state?.updateTheme(
@@ -122,11 +132,15 @@ class NativeBookReaderView extends StatefulWidget {
     this.initialCfi,
     this.initialPercentage = 0.0,
     this.engine,
+    this.initialAnnotations = const [],
     this.onTocLoaded,
     this.onRelocated,
     this.onToggleMenu,
     this.onLoadEnd,
     this.onError,
+    this.onTextSelected,
+    this.onAnnotationTap,
+    this.onFootnoteTap,
   });
 
   final BookRef bookRef;
@@ -138,11 +152,16 @@ class NativeBookReaderView extends StatefulWidget {
   final String? initialCfi;
   final double initialPercentage;
   final BookContentEngine? engine;
+  final List<BookNote> initialAnnotations;
   final ValueChanged<List<TocItem>>? onTocLoaded;
   final ValueChanged<NativeReadingLocation>? onRelocated;
   final VoidCallback? onToggleMenu;
   final VoidCallback? onLoadEnd;
   final ValueChanged<Object>? onError;
+  final ValueChanged<NativeTextSelection>? onTextSelected;
+  final void Function(BookNote note, Rect normalizedRect, String? contextText)?
+      onAnnotationTap;
+  final void Function(String footnoteText, Rect normalizedRect)? onFootnoteTap;
 
   @override
   State<NativeBookReaderView> createState() => _NativeBookReaderViewState();
@@ -189,6 +208,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
   int? _highlightStart;
   int? _highlightEnd;
 
+  // Saved annotations (highlights / underlines from tb_notes)
+  final List<BookNote> _annotations = [];
+  final Map<int, List<NativeAnnotationRange>> _resolvedAnnotations = {};
+
+  // Text selection state
+  final GlobalKey<SelectableRegionState> _selectionRegionKey =
+      GlobalKey<SelectableRegionState>();
+  String _selectedPlainText = '';
+  Offset? _pointerDownGlobal;
+  Offset? _pointerUpGlobal;
+  bool _suppressNextTapUp = false;
+
   @override
   void initState() {
     super.initState();
@@ -196,6 +227,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     _bgColor = widget.backgroundColor;
     _fgColor = widget.textColor;
     _pageTurnStyle = widget.pageTurnStyle;
+    _annotations.addAll(widget.initialAnnotations);
     _turnAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 240),
@@ -303,13 +335,17 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     if (existing != null) return existing;
 
     final chapter = await _engine.readChapter(widget.bookRef, spineIndex);
-    final doc = NativeChapterDocument.fromPlainText(
+    final format = widget.bookRef.format ?? detectBookFormat(widget.bookRef.path);
+    final doc = NativeChapterDocument.fromMarkup(
       spineIndex: spineIndex,
       title: chapter.title,
       href: chapter.href,
-      plainText: chapter.plainText,
+      rawMarkup: chapter.rawMarkup,
+      fallbackPlainText: chapter.plainText,
+      preferHtml: format == BookFormat.mobi,
     );
     _chapterDocs[spineIndex] = doc;
+    _resolveAnnotationsForChapter(spineIndex, doc);
     // Keep at most 4 chapter documents in memory.
     while (_chapterDocs.length > 4) {
       final evictKey = _chapterDocs.keys.firstWhere(
@@ -318,6 +354,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
       );
       _chapterDocs.remove(evictKey);
       _paginators.remove(evictKey);
+      _resolvedAnnotations.remove(evictKey);
     }
     return doc;
   }
@@ -584,24 +621,39 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
   Future<void> goToHref(String href) async {
     final trimmed = href.trim();
     if (trimmed.isEmpty) return;
+    if (trimmed.startsWith('#')) {
+      final anchorId = trimmed.substring(1);
+      final doc = _chapterDocs[_currentSpineIndex];
+      final targetOffset = doc?.anchorOffsets[anchorId];
+      if (targetOffset != null) {
+        _currentCharOffset = targetOffset;
+        _rebuildCurrentSpread(animate: false);
+      }
+      return;
+    }
     try {
+      final hashIdx = trimmed.indexOf('#');
+      final pathPart = hashIdx >= 0 ? trimmed.substring(0, hashIdx) : trimmed;
+      final fragment = hashIdx >= 0 ? trimmed.substring(hashIdx + 1) : '';
       final doc = await openParsedBookDocument(
         widget.bookRef.path,
         formatHint: widget.bookRef.format,
       );
       int? targetSpine;
       try {
-        targetSpine = doc.resolveHref(trimmed);
+        targetSpine = doc.resolveHref(pathPart);
       } finally {
         await doc.close();
       }
       if (targetSpine == null || targetSpine < 0 || targetSpine >= _spineCount) {
         return;
       }
-      await _ensureChapterDocument(targetSpine);
+      final chapterDoc = await _ensureChapterDocument(targetSpine);
       if (!mounted) return;
       _currentSpineIndex = targetSpine;
-      _currentCharOffset = 0;
+      _currentCharOffset = fragment.isNotEmpty
+          ? (chapterDoc.anchorOffsets[fragment] ?? 0)
+          : 0;
       _rebuildCurrentSpread(animate: false);
     } catch (error) {
       AnxLog.warning('NativeBookReaderView goToHref failed: $error');
@@ -783,6 +835,277 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     });
   }
 
+  void clearSelection() {
+    _selectedPlainText = '';
+    _selectionRegionKey.currentState?.clearSelection();
+  }
+
+  void setAnnotations(List<BookNote> notes) {
+    _annotations
+      ..clear()
+      ..addAll(notes);
+    _resolvedAnnotations.clear();
+    for (final entry in _chapterDocs.entries) {
+      _resolveAnnotationsForChapter(entry.key, entry.value);
+    }
+    if (mounted) setState(() {});
+  }
+
+  void addAnnotation(BookNote note) {
+    _annotations.removeWhere((n) =>
+        (note.id != null && n.id == note.id) || n.cfi == note.cfi);
+    _annotations.add(note);
+    final currentDoc = _chapterDocs[_currentSpineIndex];
+    if (currentDoc != null) {
+      _resolveAnnotationsForChapter(_currentSpineIndex, currentDoc);
+    }
+    if (mounted) setState(() {});
+  }
+
+  void removeAnnotation(String cfi) {
+    _annotations.removeWhere((n) => n.cfi == cfi);
+    for (final entry in _chapterDocs.entries) {
+      _resolveAnnotationsForChapter(entry.key, entry.value);
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _resolveAnnotationsForChapter(int spineIndex, NativeChapterDocument doc) {
+    final resolved = <NativeAnnotationRange>[];
+    for (final note in _annotations) {
+      if (note.type == 'bookmark') continue;
+      int? noteSpine;
+      int? cfiOffsetHint;
+      try {
+        final parsed = EpubCfiBuilder.parse(note.cfi);
+        noteSpine = EpubCfiBuilder.toSpineIndex(parsed);
+        // Extract fast offset hint from native-generated CFIs like
+        // epubcfi(/6/4!/4/2/1:120,/4/2/1:150).
+        final match = RegExp(r':(\d+)').firstMatch(note.cfi);
+        if (match != null) {
+          cfiOffsetHint = int.tryParse(match.group(1)!);
+        }
+      } catch (_) {}
+      if (noteSpine != null && noteSpine != spineIndex) continue;
+
+      final content = note.content.trim();
+      if (content.isEmpty) continue;
+      final found = _findTextOffsetInDoc(
+        doc,
+        content,
+        hintOffset: cfiOffsetHint,
+      );
+      if (found == null) continue;
+
+      resolved.add(
+        NativeAnnotationRange(
+          note: note,
+          spineIndex: spineIndex,
+          startOffset: found.$1,
+          endOffset: found.$2,
+          color: _parseNoteColor(note.color),
+        ),
+      );
+    }
+    _resolvedAnnotations[spineIndex] = resolved;
+  }
+
+  Color _parseNoteColor(String raw) {
+    final cleaned = raw.trim().replaceFirst('#', '');
+    if (cleaned.length == 6) {
+      final value = int.tryParse('FF$cleaned', radix: 16);
+      if (value != null) return Color(value);
+    } else if (cleaned.length == 8) {
+      final value = int.tryParse(cleaned, radix: 16);
+      if (value != null) return Color(value);
+    }
+    return const Color(0xFFFFD54F);
+  }
+
+  Rect _globalPointToNormalizedRect(Offset globalPos) {
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) {
+      return const Rect.fromLTRB(0.3, 0.4, 0.7, 0.5);
+    }
+    final local = box.globalToLocal(globalPos);
+    final w = math.max(1.0, box.size.width);
+    final h = math.max(1.0, box.size.height);
+    final cx = (local.dx / w).clamp(0.05, 0.95);
+    final cy = (local.dy / h).clamp(0.05, 0.95);
+    return Rect.fromLTRB(
+      (cx - 0.08).clamp(0.0, 1.0),
+      (cy - 0.03).clamp(0.0, 1.0),
+      (cx + 0.08).clamp(0.0, 1.0),
+      (cy + 0.03).clamp(0.0, 1.0),
+    );
+  }
+
+  Rect _selectionNormalizedRect() {
+    final p1 = _pointerDownGlobal;
+    final p2 = _pointerUpGlobal;
+    if (p1 == null || p2 == null) {
+      return _globalPointToNormalizedRect(p2 ?? p1 ?? Offset.zero);
+    }
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) {
+      return const Rect.fromLTRB(0.3, 0.4, 0.7, 0.5);
+    }
+    final l1 = box.globalToLocal(p1);
+    final l2 = box.globalToLocal(p2);
+    final w = math.max(1.0, box.size.width);
+    final h = math.max(1.0, box.size.height);
+    return Rect.fromLTRB(
+      (math.min(l1.dx, l2.dx) / w).clamp(0.0, 1.0),
+      (math.min(l1.dy, l2.dy) / h).clamp(0.0, 1.0),
+      (math.max(l1.dx, l2.dx) / w).clamp(0.0, 1.0),
+      (math.max(l1.dy, l2.dy) / h).clamp(0.0, 1.0),
+    );
+  }
+
+  String _extractContextAround(
+    NativeChapterDocument doc,
+    int startOffset,
+    int endOffset,
+  ) {
+    final pIdx = doc.paragraphIndexForOffset(startOffset);
+    if (pIdx < 0 || pIdx >= doc.paragraphs.length) return '';
+    final paraText = doc.paragraphs[pIdx].text;
+    if (paraText.length <= 240) return paraText;
+    final localStart = (startOffset - doc.paragraphs[pIdx].startOffset)
+        .clamp(0, paraText.length);
+    final localEnd =
+        (endOffset - doc.paragraphs[pIdx].startOffset).clamp(localStart, paraText.length);
+    final ctxStart = math.max(0, localStart - 80);
+    final ctxEnd = math.min(paraText.length, localEnd + 80);
+    return paraText.substring(ctxStart, ctxEnd);
+  }
+
+  void _emitCurrentSelectionIfReady() {
+    final raw = _selectedPlainText.replaceAll('\u3000', '').trim();
+    if (raw.isEmpty) return;
+    final spread = _currentSpread;
+    final doc = _chapterDocs[_currentSpineIndex];
+    if (spread == null || doc == null) return;
+
+    final found = _findTextOffsetInDoc(
+      doc,
+      raw,
+      hintOffset: spread.startCharOffset,
+    );
+    final start = found?.$1 ?? spread.startCharOffset;
+    final end = found?.$2 ?? math.min(doc.totalChars, start + raw.length);
+    final spineStep = (_currentSpineIndex + 1) * 2;
+    final cfi = 'epubcfi(/6/$spineStep!/4/2/1:$start,/4/2/1:$end)';
+    final normRect = _selectionNormalizedRect();
+    final ctxText = _extractContextAround(doc, start, end);
+
+    _suppressNextTapUp = true;
+    widget.onTextSelected?.call(
+      NativeTextSelection(
+        text: raw,
+        cfi: cfi,
+        spineIndex: _currentSpineIndex,
+        startOffset: start,
+        endOffset: end,
+        normalizedRect: normRect,
+        contextText: ctxText,
+      ),
+    );
+  }
+
+  Future<void> _handleFootnoteTap(String href, Offset globalPos) async {
+    _suppressNextTapUp = true;
+    final normRect = _globalPointToNormalizedRect(globalPos);
+    final text = await _resolveFootnoteText(href);
+    if (!mounted) return;
+    final displayText = (text != null && text.isNotEmpty)
+        ? text
+        : 'Footnote ($href)';
+    if (widget.onFootnoteTap != null) {
+      widget.onFootnoteTap!(displayText, normRect);
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) => Padding(
+        padding: const EdgeInsets.all(20),
+        child: SingleChildScrollView(
+          child: Text(
+            displayText,
+            style: TextStyle(fontSize: _style.fontSize * 15, height: 1.5),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<String?> _resolveFootnoteText(String href) async {
+    final trimmed = href.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith('#')) {
+      final id = trimmed.substring(1);
+      final currentDoc = _chapterDocs[_currentSpineIndex];
+      final cached = currentDoc?.footnotes[id];
+      if (cached != null && cached.isNotEmpty) return cached;
+      try {
+        final chapter = await _engine.readChapter(widget.bookRef, _currentSpineIndex);
+        final format = widget.bookRef.format ?? detectBookFormat(widget.bookRef.path);
+        return NativeMarkupParser.extractElementTextById(
+          chapter.rawMarkup,
+          id,
+          preferHtml: format == BookFormat.mobi,
+        );
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // Cross-chapter footnote reference, e.g. notes.xhtml#fn3.
+    final hashIdx = trimmed.indexOf('#');
+    final pathPart = hashIdx >= 0 ? trimmed.substring(0, hashIdx) : trimmed;
+    final targetId = hashIdx >= 0 ? trimmed.substring(hashIdx + 1) : '';
+    try {
+      final parsed = await openParsedBookDocument(
+        widget.bookRef.path,
+        formatHint: widget.bookRef.format,
+      );
+      int? targetSpine;
+      try {
+        targetSpine = parsed.resolveHref(pathPart);
+      } finally {
+        await parsed.close();
+      }
+      if (targetSpine == null) return null;
+      final chapter = await _engine.readChapter(widget.bookRef, targetSpine);
+      if (targetId.isEmpty) {
+        final plain = chapter.plainText.trim();
+        return plain.length > 600 ? '${plain.substring(0, 600)}…' : plain;
+      }
+      final format = widget.bookRef.format ?? detectBookFormat(widget.bookRef.path);
+      return NativeMarkupParser.extractElementTextById(
+        chapter.rawMarkup,
+        targetId,
+        preferHtml: format == BookFormat.mobi,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _handleAnnotationTap(BookNote note, Offset globalPos) {
+    _suppressNextTapUp = true;
+    final normRect = _globalPointToNormalizedRect(globalPos);
+    final doc = _chapterDocs[_currentSpineIndex];
+    String? ctxText;
+    if (doc != null) {
+      final found = _findTextOffsetInDoc(doc, note.content);
+      if (found != null) {
+        ctxText = _extractContextAround(doc, found.$1, found.$2);
+      }
+    }
+    widget.onAnnotationTap?.call(note, normRect, ctxText);
+  }
+
   (int, int)? _findTextOffsetInDoc(
     NativeChapterDocument doc,
     String needle, {
@@ -900,6 +1223,14 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
   }
 
   void _handleTapUp(TapUpDetails details, Size size) {
+    if (_suppressNextTapUp) {
+      _suppressNextTapUp = false;
+      return;
+    }
+    if (_selectedPlainText.trim().isNotEmpty) {
+      clearSelection();
+      return;
+    }
     final x = details.localPosition.dx;
     final ratio = x / math.max(1.0, size.width);
     if (ratio < 0.30) {
@@ -912,6 +1243,9 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
   }
 
   void _handleDragStart(DragStartDetails details) {
+    // Allow mouse drag on desktop to select text cleanly inside SelectionArea;
+    // keep interactive swipe page-turning for touch screens.
+    if (details.kind == PointerDeviceKind.mouse) return;
     if (_loading || _currentSpread == null) return;
     if (_pageTurnStyle == PageTurn.noAnimation) return;
     _turnAnim.stop();
@@ -993,6 +1327,8 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
             _highlightEnd != null
         ? (_highlightStart!, _highlightEnd!)
         : null;
+    final chapterAnnotations =
+        _resolvedAnnotations[spread.spineIndex] ?? const <NativeAnnotationRange>[];
 
     return RepaintBoundary(
       child: ColoredBox(
@@ -1006,11 +1342,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                     SizedBox(
                       width: spec.columnWidth,
                       height: spec.columnHeight,
-                      child: _NativePageColumn(
+                      child: NativePageColumn(
                         slice: spread.left,
                         spec: spec,
                         textColor: _fgColor,
+                        backgroundColor: _bgColor,
+                        bookRef: widget.bookRef,
+                        engine: _engine,
                         highlightRange: highlightRange,
+                        annotations: chapterAnnotations,
+                        onFootnoteTap: _handleFootnoteTap,
+                        onLinkTap: goToHref,
+                        onAnnotationTap: _handleAnnotationTap,
                       ),
                     ),
                     const SizedBox(width: columnGap),
@@ -1018,11 +1361,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                       width: spec.columnWidth,
                       height: spec.columnHeight,
                       child: spread.right != null
-                          ? _NativePageColumn(
+                          ? NativePageColumn(
                               slice: spread.right!,
                               spec: spec,
                               textColor: _fgColor,
+                              backgroundColor: _bgColor,
+                              bookRef: widget.bookRef,
+                              engine: _engine,
                               highlightRange: highlightRange,
+                              annotations: chapterAnnotations,
+                              onFootnoteTap: _handleFootnoteTap,
+                              onLinkTap: goToHref,
+                              onAnnotationTap: _handleAnnotationTap,
                             )
                           : const SizedBox.shrink(),
                     ),
@@ -1031,11 +1381,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
               : SizedBox(
                   width: spec.columnWidth,
                   height: spec.columnHeight,
-                  child: _NativePageColumn(
+                  child: NativePageColumn(
                     slice: spread.left,
                     spec: spec,
                     textColor: _fgColor,
+                    backgroundColor: _bgColor,
+                    bookRef: widget.bookRef,
+                    engine: _engine,
                     highlightRange: highlightRange,
+                    annotations: chapterAnnotations,
+                    onFootnoteTap: _handleFootnoteTap,
+                    onLinkTap: goToHref,
+                    onAnnotationTap: _handleAnnotationTap,
                   ),
                 ),
         ),
@@ -1192,107 +1549,40 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
           return ColoredBox(color: _bgColor);
         }
 
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapUp: (details) => _handleTapUp(details, size),
-          onHorizontalDragStart: _handleDragStart,
-          onHorizontalDragUpdate: _handleDragUpdate,
-          onHorizontalDragEnd: (details) => _handleDragEnd(details, size.width),
-          child: ClipRect(
-            child: SizedBox.expand(
-              child: _buildAnimatedPages(size),
+        return Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (event) {
+            _pointerDownGlobal = event.position;
+          },
+          onPointerUp: (event) {
+            _pointerUpGlobal = event.position;
+            if (_selectedPlainText.trim().isNotEmpty) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _emitCurrentSelectionIfReady();
+              });
+            }
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (details) => _handleTapUp(details, size),
+            onHorizontalDragStart: _handleDragStart,
+            onHorizontalDragUpdate: _handleDragUpdate,
+            onHorizontalDragEnd: (details) => _handleDragEnd(details, size.width),
+            child: SelectionArea(
+              key: _selectionRegionKey,
+              contextMenuBuilder: (_, __) => const SizedBox.shrink(),
+              onSelectionChanged: (content) {
+                _selectedPlainText = content?.plainText ?? '';
+              },
+              child: ClipRect(
+                child: SizedBox.expand(
+                  child: _buildAnimatedPages(size),
+                ),
+              ),
             ),
           ),
         );
       },
-    );
-  }
-}
-
-class _NativePageColumn extends StatelessWidget {
-  const _NativePageColumn({
-    required this.slice,
-    required this.spec,
-    required this.textColor,
-    this.highlightRange,
-  });
-
-  final NativePageSlice slice;
-  final NativePageLayoutSpec spec;
-  final Color textColor;
-  final (int, int)? highlightRange;
-
-  @override
-  Widget build(BuildContext context) {
-    final bodyStyle = spec.bodyStyle(textColor);
-    final headingStyle = spec.headingStyle(textColor);
-    final highlightBg = Theme.of(context).colorScheme.primary.withValues(alpha: 0.24);
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (var i = 0; i < slice.segments.length; i++)
-          _buildSegment(
-            slice.segments[i],
-            bodyStyle: bodyStyle,
-            headingStyle: headingStyle,
-            highlightBg: highlightBg,
-            isLast: i == slice.segments.length - 1,
-          ),
-      ],
-    );
-  }
-
-  Widget _buildSegment(
-    NativePageSegment seg, {
-    required TextStyle bodyStyle,
-    required TextStyle headingStyle,
-    required Color highlightBg,
-    required bool isLast,
-  }) {
-    final indent = (!seg.isHeading && seg.isParagraphStart && spec.indentChars >= 0.5)
-        ? '\u3000' * spec.indentChars.round()
-        : '';
-    final baseStyle = seg.isHeading ? headingStyle : bodyStyle;
-    final bottomSpace = (isLast || !seg.isParagraphEnd)
-        ? 0.0
-        : (seg.isHeading
-            ? math.max(spec.paragraphSpacing, spec.fontSize * 0.9)
-            : spec.paragraphSpacing);
-
-    final hl = highlightRange;
-    final InlineSpan span;
-    if (hl != null && hl.$2 > seg.globalStart && hl.$1 < seg.globalEnd) {
-      final localStart = (hl.$1 - seg.globalStart).clamp(0, seg.text.length);
-      final localEnd = (hl.$2 - seg.globalStart).clamp(localStart, seg.text.length);
-      span = TextSpan(
-        style: baseStyle,
-        children: [
-          if (indent.isNotEmpty) TextSpan(text: indent),
-          if (localStart > 0) TextSpan(text: seg.text.substring(0, localStart)),
-          if (localEnd > localStart)
-            TextSpan(
-              text: seg.text.substring(localStart, localEnd),
-              style: baseStyle.copyWith(backgroundColor: highlightBg),
-            ),
-          if (localEnd < seg.text.length)
-            TextSpan(text: seg.text.substring(localEnd)),
-        ],
-      );
-    } else {
-      span = TextSpan(
-        text: '$indent${seg.text}',
-        style: baseStyle,
-      );
-    }
-
-    return Padding(
-      padding: EdgeInsets.only(bottom: bottomSpace),
-      child: RichText(
-        text: span,
-        textAlign: seg.isHeading ? TextAlign.left : spec.textAlign,
-      ),
     );
   }
 }

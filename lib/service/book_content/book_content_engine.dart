@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:anx_reader/models/toc_item.dart';
 import 'package:anx_reader/service/book_content/book_document_parser.dart';
@@ -58,6 +60,8 @@ class DefaultBookContentEngine implements BookContentEngine {
     int maxCachedChapters = 6,
     int maxCachedBytes = 8 * 1024 * 1024,
     int maxCachedBooks = 4,
+    int maxCachedResources = 32,
+    int maxCachedResourceBytes = 16 * 1024 * 1024,
     this.useIsolate = true,
   })  : _chapterCache = LruCache<String, ChapterContent>(
           maxEntries: maxCachedChapters,
@@ -66,10 +70,16 @@ class DefaultBookContentEngine implements BookContentEngine {
         ),
         _bookIndexCache = LruCache<String, _BookIndexCache>(
           maxEntries: maxCachedBooks,
+        ),
+        _resourceCache = LruCache<String, Uint8List>(
+          maxEntries: maxCachedResources,
+          maxWeight: maxCachedResourceBytes,
+          weightOf: (bytes) => bytes.length,
         );
 
   final LruCache<String, ChapterContent> _chapterCache;
   final LruCache<String, _BookIndexCache> _bookIndexCache;
+  final LruCache<String, Uint8List> _resourceCache;
   final bool useIsolate;
 
   BookContentCacheStats get cacheStats => BookContentCacheStats(
@@ -120,6 +130,40 @@ class DefaultBookContentEngine implements BookContentEngine {
     final chapter = await _runTask(() => _readChapterSync(path, format, spineIndex));
     _chapterCache.put(chapterKey, chapter);
     return chapter;
+  }
+
+  @override
+  Future<Uint8List?> readResource(BookRef book, String href) async {
+    final trimmed = href.trim();
+    if (trimmed.isEmpty) return null;
+
+    if (trimmed.startsWith('data:')) {
+      final commaIdx = trimmed.indexOf(',');
+      if (commaIdx < 0) return null;
+      final meta = trimmed.substring(5, commaIdx).toLowerCase();
+      final payload = trimmed.substring(commaIdx + 1);
+      try {
+        if (meta.contains(';base64')) {
+          return base64Decode(payload.replaceAll(RegExp(r'\s+'), ''));
+        }
+        return Uint8List.fromList(utf8.encode(Uri.decodeComponent(payload)));
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final bookKey = await _resolveBookKey(book);
+    final resourceKey = '$bookKey|res|$trimmed';
+    final cached = _resourceCache.get(resourceKey);
+    if (cached != null) return cached;
+
+    final path = book.path;
+    final format = book.format;
+    final bytes = await _runTask(() => _readResourceSync(path, format, trimmed));
+    if (bytes != null && bytes.isNotEmpty) {
+      _resourceCache.put(resourceKey, bytes);
+    }
+    return bytes;
   }
 
   @override
@@ -210,12 +254,14 @@ class DefaultBookContentEngine implements BookContentEngine {
     final prefix = book.cacheKey ?? book.path;
     _bookIndexCache.removeWhere((k, _) => k.startsWith('$prefix|'));
     _chapterCache.removeWhere((k, _) => k.startsWith('$prefix|'));
+    _resourceCache.removeWhere((k, _) => k.startsWith('$prefix|'));
   }
 
   @override
   void clearCache() {
     _bookIndexCache.clear();
     _chapterCache.clear();
+    _resourceCache.clear();
   }
 
   Future<T> _runTask<T>(FutureOr<T> Function() task) {
@@ -456,6 +502,19 @@ Future<int?> _resolveHrefSync(
   final doc = await openParsedBookDocument(path, formatHint: format);
   try {
     return doc.resolveHref(href);
+  } finally {
+    await doc.close();
+  }
+}
+
+Future<Uint8List?> _readResourceSync(
+  String path,
+  BookFormat? format,
+  String href,
+) async {
+  final doc = await openParsedBookDocument(path, formatHint: format);
+  try {
+    return await doc.readResource(href);
   } finally {
     await doc.close();
   }

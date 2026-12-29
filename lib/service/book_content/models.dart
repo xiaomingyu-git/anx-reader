@@ -374,6 +374,10 @@ abstract interface class BookContentEngine {
 
   Future<ChapterContent> readChapter(BookRef book, int spineIndex);
 
+  /// Loads raw bytes for an embedded resource (e.g., EPUB image entry, FB2
+  /// binary id, or MOBI image record), or `null` if not found.
+  Future<Uint8List?> readResource(BookRef book, String href);
+
   Future<String> readChapterByHref(
     BookRef book,
     String href, {

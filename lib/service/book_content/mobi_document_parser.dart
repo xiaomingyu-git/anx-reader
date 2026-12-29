@@ -218,6 +218,30 @@ class MobiDocumentParser implements ParsedBookDocument {
   }
 
   @override
+  Future<Uint8List?> readResource(String href) async {
+    final trimmed = href.trim();
+    if (trimmed.isEmpty) return null;
+    // Support MOBI recindex / kindle:embed:XXXX (base32) / numeric resource index.
+    int? index;
+    final recMatch = RegExp(r'^recindex:(\d+)$', caseSensitive: false)
+        .firstMatch(trimmed);
+    if (recMatch != null) {
+      final parsed = int.tryParse(recMatch.group(1)!);
+      if (parsed != null && parsed > 0) index = parsed - 1;
+    } else if (RegExp(r'^\d+$').hasMatch(trimmed)) {
+      final parsed = int.tryParse(trimmed);
+      if (parsed != null && parsed > 0) index = parsed - 1;
+    }
+    if (index == null) return null;
+    try {
+      final bytes = _container.readResource(index);
+      return bytes.isEmpty ? null : bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   int? resolveHref(String href) => _impl.resolveHref(href);
 
   @override

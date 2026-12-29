@@ -357,6 +357,10 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
   }
 
   void addAnnotation(BookNote bookNote) {
+    if (_useNativeRenderer) {
+      _nativeController.addAnnotation(bookNote);
+      return;
+    }
     _send(
       _bridge?.addAnnotation(
         id: bookNote.id,
@@ -384,7 +388,19 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
     _send(_bridge?.addBookmarkHere());
   }
 
-  void removeAnnotation(String cfi) => _send(_bridge?.removeAnnotation(cfi));
+  void removeAnnotation(String cfi) {
+    if (_useNativeRenderer) {
+      _nativeController.removeAnnotation(cfi);
+      return;
+    }
+    _send(_bridge?.removeAnnotation(cfi));
+  }
+
+  void clearNativeSelection() {
+    if (_useNativeRenderer) {
+      _nativeController.clearSelection();
+    }
+  }
 
   void clearSearch() {
     _searchGeneration++;
@@ -1467,8 +1483,67 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
         onToggleMenu: () {
           widget.showOrHideAppBarAndBottomBar(true);
         },
+        onTextSelected: (selection) {
+          if (!mounted) return;
+          removeOverlay();
+          _lastSelectionContextText = selection.contextText;
+          showContextMenu(
+            context,
+            selection.normalizedRect.left,
+            selection.normalizedRect.top,
+            selection.normalizedRect.right,
+            selection.normalizedRect.bottom,
+            selection.text,
+            selection.cfi,
+            null,
+            false,
+            Axis.horizontal,
+            contextText: selection.contextText,
+          );
+        },
+        onAnnotationTap: (note, normRect, contextText) {
+          if (!mounted) return;
+          removeOverlay();
+          _lastSelectionContextText = contextText;
+          showContextMenu(
+            context,
+            normRect.left,
+            normRect.top,
+            normRect.right,
+            normRect.bottom,
+            note.content,
+            note.cfi,
+            note.id,
+            false,
+            Axis.horizontal,
+            contextText: contextText,
+          );
+        },
+        onFootnoteTap: (footnoteText, normRect) {
+          if (!mounted) return;
+          removeOverlay();
+          showContextMenu(
+            context,
+            normRect.left,
+            normRect.top,
+            normRect.right,
+            normRect.bottom,
+            footnoteText,
+            cfi,
+            null,
+            true,
+            Axis.horizontal,
+          );
+        },
         onLoadEnd: () {
           widget.onLoadEnd();
+          unawaited(
+            bookNoteDao.selectBookNotesByBookId(widget.book.id).then((notes) {
+              if (mounted && _useNativeRenderer) {
+                _nativeController.setAnnotations(notes);
+              }
+            }),
+          );
         },
         onError: (error) {
           AnxLog.warning(

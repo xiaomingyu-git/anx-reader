@@ -2,27 +2,140 @@ import 'dart:math' as math;
 
 import 'package:anx_reader/enums/text_alignment.dart';
 import 'package:anx_reader/models/book_style.dart';
+import 'package:anx_reader/page/book_player/native_reader/native_markup_parser.dart';
 import 'package:flutter/painting.dart';
 
-/// Normalized paragraph inside a chapter for incremental O(1)-viewport
-/// pagination.
+/// Semantic block kind inside a chapter.
+enum NativeBlockKind {
+  paragraph,
+  heading,
+  blockquote,
+  listItem,
+  codeBlock,
+  horizontalRule,
+  image,
+  table,
+}
+
+/// Inline formatting / link / footnote reference span relative to a
+/// [NativeParagraph.text] or [NativePageSegment.text].
+class NativeInlineSpan {
+  const NativeInlineSpan({
+    required this.start,
+    required this.end,
+    this.bold = false,
+    this.italic = false,
+    this.underline = false,
+    this.strikethrough = false,
+    this.code = false,
+    this.superscript = false,
+    this.subscript = false,
+    this.href,
+    this.isFootnoteRef = false,
+  });
+
+  final int start;
+  final int end;
+  final bool bold;
+  final bool italic;
+  final bool underline;
+  final bool strikethrough;
+  final bool code;
+  final bool superscript;
+  final bool subscript;
+  final String? href;
+  final bool isFootnoteRef;
+
+  NativeInlineSpan copyWithRange({required int start, required int end}) {
+    return NativeInlineSpan(
+      start: start,
+      end: end,
+      bold: bold,
+      italic: italic,
+      underline: underline,
+      strikethrough: strikethrough,
+      code: code,
+      superscript: superscript,
+      subscript: subscript,
+      href: href,
+      isFootnoteRef: isFootnoteRef,
+    );
+  }
+}
+
+/// A single cell inside a [NativeTableData] row.
+class NativeTableCell {
+  const NativeTableCell({
+    required this.text,
+    this.isHeader = false,
+    this.colSpan = 1,
+  });
+
+  final String text;
+  final bool isHeader;
+  final int colSpan;
+}
+
+/// A single row inside a [NativeTableData].
+class NativeTableRow {
+  const NativeTableRow({
+    required this.cells,
+    this.isHeaderRow = false,
+  });
+
+  final List<NativeTableCell> cells;
+  final bool isHeaderRow;
+}
+
+/// Parsed HTML `<table>` data rendered as an atomic paginated block.
+class NativeTableData {
+  const NativeTableData({
+    required this.rows,
+    required this.columnCount,
+  });
+
+  final List<NativeTableRow> rows;
+  final int columnCount;
+}
+
+/// Normalized block inside a chapter for incremental O(1)-viewport pagination.
 class NativeParagraph {
   const NativeParagraph({
     required this.index,
     required this.text,
     required this.startOffset,
     required this.endOffset,
-    this.isHeading = false,
-  });
+    bool isHeading = false,
+    NativeBlockKind? kind,
+    this.headingLevel = 0,
+    this.textAlign,
+    this.inlineSpans = const [],
+    this.imageSrc,
+    this.imageAlt,
+    this.tableData,
+  }) : kind = kind ??
+            (isHeading ? NativeBlockKind.heading : NativeBlockKind.paragraph);
 
   final int index;
   final String text;
   final int startOffset;
   final int endOffset;
-  final bool isHeading;
+  final NativeBlockKind kind;
+  final int headingLevel;
+  final TextAlign? textAlign;
+  final List<NativeInlineSpan> inlineSpans;
+  final String? imageSrc;
+  final String? imageAlt;
+  final NativeTableData? tableData;
+
+  bool get isHeading => kind == NativeBlockKind.heading;
+  bool get isAtomicBlock =>
+      kind == NativeBlockKind.horizontalRule ||
+      kind == NativeBlockKind.image ||
+      kind == NativeBlockKind.table;
 }
 
-/// A single rendered paragraph slice belonging to one column/page.
+/// A single rendered block/paragraph slice belonging to one column/page.
 class NativePageSegment {
   const NativePageSegment({
     required this.paragraphIndex,
@@ -32,6 +145,14 @@ class NativePageSegment {
     required this.isHeading,
     required this.isParagraphStart,
     required this.isParagraphEnd,
+    this.kind = NativeBlockKind.paragraph,
+    this.headingLevel = 0,
+    this.textAlign,
+    this.inlineSpans = const [],
+    this.imageSrc,
+    this.imageAlt,
+    this.tableData,
+    this.allocatedHeight,
   });
 
   final int paragraphIndex;
@@ -41,6 +162,19 @@ class NativePageSegment {
   final bool isHeading;
   final bool isParagraphStart;
   final bool isParagraphEnd;
+  final NativeBlockKind kind;
+  final int headingLevel;
+  final TextAlign? textAlign;
+  final List<NativeInlineSpan> inlineSpans;
+  final String? imageSrc;
+  final String? imageAlt;
+  final NativeTableData? tableData;
+  final double? allocatedHeight;
+
+  bool get isAtomicBlock =>
+      kind == NativeBlockKind.horizontalRule ||
+      kind == NativeBlockKind.image ||
+      kind == NativeBlockKind.table;
 }
 
 /// One paginated column/page produced by [NativeChapterPaginator].
@@ -141,14 +275,66 @@ class NativePageLayoutSpec {
         fontFamily: fontFamily,
       );
 
-  TextStyle headingStyle(Color color) => TextStyle(
-        color: color,
-        fontSize: headingFontSize,
-        height: math.max(1.25, lineHeight * 0.85),
-        fontWeight: FontWeight.w700,
+  TextStyle headingStyle(Color color, {int level = 1}) {
+    final factor = switch (level) {
+      1 => 1.08,
+      2 => 1.0,
+      3 => 0.92,
+      4 => 0.86,
+      _ => 0.82,
+    };
+    final size = math.max(fontSize * 1.05, headingFontSize * factor);
+    return TextStyle(
+      color: color,
+      fontSize: size,
+      height: math.max(1.25, lineHeight * 0.85),
+      fontWeight: FontWeight.w700,
+      letterSpacing: letterSpacing,
+      fontFamily: fontFamily,
+    );
+  }
+
+  TextStyle blockquoteStyle(Color color) => TextStyle(
+        color: color.withValues(alpha: 0.82),
+        fontSize: math.max(11.0, fontSize * 0.95),
+        height: lineHeight,
+        fontStyle: FontStyle.italic,
+        fontWeight: fontWeight,
         letterSpacing: letterSpacing,
+        wordSpacing: wordSpacing,
         fontFamily: fontFamily,
       );
+
+  TextStyle codeBlockStyle(Color color) => TextStyle(
+        color: color,
+        fontSize: math.max(10.0, fontSize * 0.86),
+        height: math.max(1.25, lineHeight * 0.88),
+        fontFamily: 'monospace',
+      );
+
+  TextStyle styleForInline(TextStyle base, NativeInlineSpan span, Color accent) {
+    final decorations = <TextDecoration>[];
+    if (span.underline || (span.href != null && !span.isFootnoteRef)) {
+      decorations.add(TextDecoration.underline);
+    }
+    if (span.strikethrough) {
+      decorations.add(TextDecoration.lineThrough);
+    }
+    return base.copyWith(
+      fontWeight: span.bold ? FontWeight.w700 : base.fontWeight,
+      fontStyle: span.italic ? FontStyle.italic : base.fontStyle,
+      decoration: decorations.isEmpty
+          ? base.decoration
+          : TextDecoration.combine(decorations),
+      fontFamily: span.code ? 'monospace' : base.fontFamily,
+      fontSize: (span.superscript || span.subscript)
+          ? (base.fontSize ?? fontSize) * 0.72
+          : (span.code
+              ? (base.fontSize ?? fontSize) * 0.9
+              : base.fontSize),
+      color: (span.isFootnoteRef || span.href != null) ? accent : base.color,
+    );
+  }
 
   @override
   bool operator ==(Object other) {
@@ -185,7 +371,7 @@ class NativePageLayoutSpec {
       );
 }
 
-/// Parsed paragraph list for a single chapter.
+/// Parsed block list for a single chapter.
 class NativeChapterDocument {
   NativeChapterDocument._({
     required this.spineIndex,
@@ -193,11 +379,51 @@ class NativeChapterDocument {
     required this.href,
     required this.paragraphs,
     required this.totalChars,
+    this.anchorOffsets = const {},
+    this.footnotes = const {},
   });
 
   /// Maximum chunk length for a single paragraph without line breaks so
   /// [TextPainter.layout] always stays O(1) (< 1 ms) even on malformed files.
   static const int _maxSingleParagraphChars = 1200;
+
+  factory NativeChapterDocument.fromParsedBlocks({
+    required int spineIndex,
+    required String title,
+    required String href,
+    required List<NativeParagraph> paragraphs,
+    required int totalChars,
+    Map<String, int> anchorOffsets = const {},
+    Map<String, String> footnotes = const {},
+  }) {
+    return NativeChapterDocument._(
+      spineIndex: spineIndex,
+      title: title,
+      href: href,
+      paragraphs: paragraphs,
+      totalChars: math.max(totalChars, 1),
+      anchorOffsets: anchorOffsets,
+      footnotes: footnotes,
+    );
+  }
+
+  factory NativeChapterDocument.fromMarkup({
+    required int spineIndex,
+    required String title,
+    required String href,
+    required String rawMarkup,
+    required String fallbackPlainText,
+    bool preferHtml = false,
+  }) {
+    return NativeMarkupParser.parse(
+      spineIndex: spineIndex,
+      title: title,
+      href: href,
+      rawMarkup: rawMarkup,
+      fallbackPlainText: fallbackPlainText,
+      preferHtml: preferHtml,
+    );
+  }
 
   factory NativeChapterDocument.fromPlainText({
     required int spineIndex,
@@ -227,6 +453,7 @@ class NativeChapterDocument {
             startOffset: cursor,
             endOffset: cursor + trimmed.length,
             isHeading: isHeading,
+            headingLevel: isHeading ? 1 : 0,
           ),
         );
         cursor += trimmed.length + 1;
@@ -262,6 +489,7 @@ class NativeChapterDocument {
           startOffset: 0,
           endOffset: normalizedTitle.length,
           isHeading: true,
+          headingLevel: 1,
         ),
       );
       cursor = normalizedTitle.length;
@@ -297,6 +525,12 @@ class NativeChapterDocument {
   final String href;
   final List<NativeParagraph> paragraphs;
   final int totalChars;
+
+  /// Map of HTML element `id` -> character offset inside this chapter.
+  final Map<String, int> anchorOffsets;
+
+  /// Map of footnote element `id` -> extracted plain text for popup display.
+  final Map<String, String> footnotes;
 
   bool get isEmpty => paragraphs.isEmpty;
 
@@ -486,13 +720,46 @@ class NativeChapterPaginator {
         : document.totalChars;
     var pageEnd = pageStart;
 
-    final bodyStyle = spec.bodyStyle(const Color(0xFF000000));
-    final headingStyle = spec.headingStyle(const Color(0xFF000000));
+    const measureColor = Color(0xFF000000);
+    final bodyStyle = spec.bodyStyle(measureColor);
 
     while (pIdx < document.paragraphs.length && remainingHeight > 0) {
       final para = document.paragraphs[pIdx];
       if (para.startOffset >= effectiveEnd) break;
-      final localLimit = (effectiveEnd - para.startOffset).clamp(0, para.text.length);
+
+      // Atomic blocks: horizontal rule, image, table.
+      if (para.isAtomicBlock) {
+        final blockHeight = _measureAtomicBlockHeight(para);
+        final spacing = math.max(spec.paragraphSpacing, 12.0);
+        if (blockHeight > remainingHeight + 0.5 && segments.isNotEmpty) {
+          break;
+        }
+        final fittedHeight = math.min(blockHeight, math.max(40.0, remainingHeight));
+        segments.add(
+          NativePageSegment(
+            paragraphIndex: para.index,
+            text: para.text,
+            globalStart: para.startOffset,
+            globalEnd: para.endOffset,
+            isHeading: false,
+            isParagraphStart: true,
+            isParagraphEnd: true,
+            kind: para.kind,
+            imageSrc: para.imageSrc,
+            imageAlt: para.imageAlt,
+            tableData: para.tableData,
+            allocatedHeight: fittedHeight,
+          ),
+        );
+        pageEnd = para.endOffset + 1;
+        remainingHeight -= fittedHeight + spacing;
+        pIdx++;
+        pLocalStart = 0;
+        continue;
+      }
+
+      final localLimit =
+          (effectiveEnd - para.startOffset).clamp(0, para.text.length);
       if (pLocalStart >= localLimit) {
         pIdx++;
         pLocalStart = 0;
@@ -506,23 +773,67 @@ class NativeChapterPaginator {
       }
 
       final isParaStart = pLocalStart == 0;
-      final indentPrefix = (!para.isHeading && isParaStart && spec.indentChars >= 0.5)
-          ? '\u3000' * spec.indentChars.round()
-          : '';
+      final allowIndent = para.kind == NativeBlockKind.paragraph &&
+          para.textAlign != TextAlign.center &&
+          isParaStart &&
+          spec.indentChars >= 0.5;
+      final indentPrefix =
+          allowIndent ? '\u3000' * spec.indentChars.round() : '';
       final displayText = '$indentPrefix$remainingText';
-      final style = para.isHeading ? headingStyle : bodyStyle;
+
+      final style = switch (para.kind) {
+        NativeBlockKind.heading =>
+          spec.headingStyle(measureColor, level: para.headingLevel),
+        NativeBlockKind.blockquote => spec.blockquoteStyle(measureColor),
+        NativeBlockKind.codeBlock => spec.codeBlockStyle(measureColor),
+        _ => bodyStyle,
+      };
+
+      final blockMaxWidth = switch (para.kind) {
+        NativeBlockKind.blockquote => math.max(60.0, spec.columnWidth - 20.0),
+        NativeBlockKind.codeBlock => math.max(60.0, spec.columnWidth - 20.0),
+        NativeBlockKind.listItem => math.max(60.0, spec.columnWidth - 12.0),
+        _ => spec.columnWidth,
+      };
+
+      final extraBlockChromeHeight = para.kind == NativeBlockKind.codeBlock
+          ? 16.0
+          : (para.kind == NativeBlockKind.blockquote ? 6.0 : 0.0);
+
+      final slicedSpans = para.inlineSpans.isEmpty
+          ? const <NativeInlineSpan>[]
+          : _sliceInlineSpans(
+              para.inlineSpans,
+              from: pLocalStart,
+              to: localLimit,
+            );
+
+      final textSpan = slicedSpans.isEmpty
+          ? TextSpan(text: displayText, style: style)
+          : _buildMeasureTextSpan(
+              indentPrefix: indentPrefix,
+              text: remainingText,
+              baseStyle: style,
+              spans: slicedSpans,
+            );
+
+      final effectiveAlign = para.textAlign ??
+          (para.isHeading || para.kind == NativeBlockKind.codeBlock
+              ? TextAlign.left
+              : spec.textAlign);
 
       final painter = TextPainter(
-        text: TextSpan(text: displayText, style: style),
+        text: textSpan,
         textDirection: TextDirection.ltr,
-        textAlign: para.isHeading ? TextAlign.left : spec.textAlign,
-      )..layout(maxWidth: spec.columnWidth);
+        textAlign: effectiveAlign,
+      )..layout(maxWidth: blockMaxWidth);
 
       final paraSpacing = para.isHeading
           ? math.max(spec.paragraphSpacing, spec.fontSize * 0.9)
           : spec.paragraphSpacing;
 
-      if (painter.height <= remainingHeight + 0.5) {
+      final totalBlockHeight = painter.height + extraBlockChromeHeight;
+      if (totalBlockHeight <= remainingHeight + 0.5) {
         // Whole remaining paragraph (up to effectiveEnd) fits on this page.
         final segStart = para.startOffset + pLocalStart;
         final segEnd = para.startOffset + localLimit;
@@ -536,10 +847,14 @@ class NativeChapterPaginator {
             isHeading: para.isHeading,
             isParagraphStart: isParaStart,
             isParagraphEnd: reachedParaEnd,
+            kind: para.kind,
+            headingLevel: para.headingLevel,
+            textAlign: para.textAlign,
+            inlineSpans: slicedSpans,
           ),
         );
         pageEnd = reachedParaEnd ? segEnd + 1 : segEnd;
-        remainingHeight -= painter.height + paraSpacing;
+        remainingHeight -= totalBlockHeight + paraSpacing;
         if (!reachedParaEnd) break;
         pIdx++;
         pLocalStart = 0;
@@ -548,11 +863,13 @@ class NativeChapterPaginator {
 
       // Paragraph overflows the remaining height: fit as many complete lines
       // as possible inside remainingHeight.
+      final availableForLines =
+          math.max(0.0, remainingHeight - extraBlockChromeHeight);
       final metrics = painter.computeLineMetrics();
       var fittingLines = 0;
       var usedHeight = 0.0;
       for (final line in metrics) {
-        if (usedHeight + line.height <= remainingHeight + 0.5) {
+        if (usedHeight + line.height <= availableForLines + 0.5) {
           usedHeight += line.height;
           fittingLines++;
         } else {
@@ -583,6 +900,9 @@ class NativeChapterPaginator {
       final segStart = para.startOffset + pLocalStart;
       final segEnd = segStart + rawCharsTaken;
       final reachedParaEnd = segEnd >= para.endOffset;
+      final takenSpans = slicedSpans.isEmpty
+          ? const <NativeInlineSpan>[]
+          : _sliceInlineSpans(slicedSpans, from: 0, to: rawCharsTaken);
 
       segments.add(
         NativePageSegment(
@@ -593,6 +913,10 @@ class NativeChapterPaginator {
           isHeading: para.isHeading,
           isParagraphStart: isParaStart,
           isParagraphEnd: reachedParaEnd,
+          kind: para.kind,
+          headingLevel: para.headingLevel,
+          textAlign: para.textAlign,
+          inlineSpans: takenSpans,
         ),
       );
       pageEnd = reachedParaEnd ? para.endOffset + 1 : segEnd;
@@ -613,6 +937,109 @@ class NativeChapterPaginator {
       _forwardCache[clampedStart] = result;
     }
     return result;
+  }
+
+  double _measureAtomicBlockHeight(NativeParagraph para) {
+    switch (para.kind) {
+      case NativeBlockKind.horizontalRule:
+        return 24.0;
+      case NativeBlockKind.image:
+        final captionExtra =
+            (para.imageAlt != null && para.imageAlt!.isNotEmpty) ? 24.0 : 0.0;
+        final preferred = math.min(
+          spec.columnHeight * 0.62,
+          math.max(140.0, spec.columnWidth * 0.65),
+        );
+        return math.min(spec.columnHeight, preferred + captionExtra);
+      case NativeBlockKind.table:
+        final table = para.tableData;
+        if (table == null || table.rows.isEmpty) return 40.0;
+        final cols = math.max(1, table.columnCount);
+        final cellWidth = math.max(48.0, (spec.columnWidth - 16.0) / cols - 12.0);
+        final cellStyle = TextStyle(
+          fontSize: math.max(11.0, spec.fontSize * 0.85),
+          height: 1.35,
+          fontFamily: spec.fontFamily,
+        );
+        var total = 8.0;
+        for (final row in table.rows) {
+          var rowMax = cellStyle.fontSize! * 1.35 + 12.0;
+          for (final cell in row.cells) {
+            if (cell.text.isEmpty) continue;
+            final p = TextPainter(
+              text: TextSpan(
+                text: cell.text,
+                style: cell.isHeader
+                    ? cellStyle.copyWith(fontWeight: FontWeight.w700)
+                    : cellStyle,
+              ),
+              textDirection: TextDirection.ltr,
+            )..layout(maxWidth: cellWidth * cell.colSpan);
+            rowMax = math.max(rowMax, p.height + 12.0);
+          }
+          total += rowMax;
+          if (total >= spec.columnHeight) {
+            return spec.columnHeight;
+          }
+        }
+        return total;
+      default:
+        return 24.0;
+    }
+  }
+
+  List<NativeInlineSpan> _sliceInlineSpans(
+    List<NativeInlineSpan> spans, {
+    required int from,
+    required int to,
+  }) {
+    final out = <NativeInlineSpan>[];
+    for (final s in spans) {
+      if (s.end <= from || s.start >= to) continue;
+      final ns = math.max(0, s.start - from);
+      final ne = math.min(to - from, s.end - from);
+      if (ne > ns) {
+        out.add(s.copyWithRange(start: ns, end: ne));
+      }
+    }
+    return out;
+  }
+
+  TextSpan _buildMeasureTextSpan({
+    required String indentPrefix,
+    required String text,
+    required TextStyle baseStyle,
+    required List<NativeInlineSpan> spans,
+  }) {
+    final children = <InlineSpan>[];
+    if (indentPrefix.isNotEmpty) {
+      children.add(TextSpan(text: indentPrefix, style: baseStyle));
+    }
+    var pos = 0;
+    for (final span in spans) {
+      final s = span.start.clamp(pos, text.length);
+      final e = span.end.clamp(s, text.length);
+      if (s > pos) {
+        children.add(TextSpan(text: text.substring(pos, s), style: baseStyle));
+      }
+      if (e > s) {
+        children.add(
+          TextSpan(
+            text: text.substring(s, e),
+            style: spec.styleForInline(
+              baseStyle,
+              span,
+              const Color(0xFF000000),
+            ),
+          ),
+        );
+        pos = e;
+      }
+    }
+    if (pos < text.length) {
+      children.add(TextSpan(text: text.substring(pos), style: baseStyle));
+    }
+    return TextSpan(style: baseStyle, children: children);
   }
 
   /// Finds the page immediately preceding [endCharOffset] by paginating forward

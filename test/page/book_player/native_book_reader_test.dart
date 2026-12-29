@@ -1,13 +1,16 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:anx_reader/config/shared_preference_provider.dart';
 import 'package:anx_reader/enums/text_alignment.dart';
+import 'package:anx_reader/models/book_note.dart';
 import 'package:anx_reader/models/book_style.dart';
 import 'package:anx_reader/models/toc_item.dart';
 import 'package:anx_reader/page/book_player/native_reader/native_book_reader_view.dart';
 import 'package:anx_reader/page/book_player/native_reader/native_chapter_paginator.dart';
 import 'package:anx_reader/service/book_content/book_content.dart';
 import 'package:anx_reader/widgets/reading_page/style_widget.dart';
+import 'package:archive/archive.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -201,5 +204,225 @@ void main() {
     await tester.pumpAndSettle();
     expect(locations.last.spineIndex, 0);
     expect(locations.last.charOffset, greaterThan(0));
+  });
+
+  test('NativeChapterDocument.fromMarkup parses rich text, images, tables, and footnotes',
+      () {
+    const markup = '''
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <h1 align="center">Rich Chapter</h1>
+    <p>Normal <strong>bold</strong> and <em>italic</em> and <code>code()</code> with
+      <a epub:type="noteref" href="#fn1">1</a>.</p>
+    <blockquote><p>Quoted wisdom line.</p></blockquote>
+    <ul><li>Item alpha</li><li>Item beta</li></ul>
+    <hr/>
+    <p><img src="../images/fig1.png" alt="Figure 1"/></p>
+    <table>
+      <thead><tr><th>Col A</th><th>Col B</th></tr></thead>
+      <tbody><tr><td>Val 1</td><td>Val 2</td></tr></tbody>
+    </table>
+    <aside epub:type="footnote" id="fn1"><p>This is footnote one.</p></aside>
+  </body>
+</html>
+''';
+
+    final doc = NativeChapterDocument.fromMarkup(
+      spineIndex: 0,
+      title: 'Rich Chapter',
+      href: 'OEBPS/text/ch1.xhtml',
+      rawMarkup: markup,
+      fallbackPlainText: '',
+    );
+
+    expect(
+      doc.paragraphs.map((p) => p.kind).toList(),
+      containsAll([
+        NativeBlockKind.heading,
+        NativeBlockKind.paragraph,
+        NativeBlockKind.blockquote,
+        NativeBlockKind.listItem,
+        NativeBlockKind.horizontalRule,
+        NativeBlockKind.image,
+        NativeBlockKind.table,
+      ]),
+    );
+
+    final heading = doc.paragraphs.first;
+    expect(heading.headingLevel, 1);
+    expect(heading.textAlign, TextAlign.center);
+
+    final richPara = doc.paragraphs[1];
+    expect(richPara.inlineSpans.any((s) => s.bold), isTrue);
+    expect(richPara.inlineSpans.any((s) => s.italic), isTrue);
+    expect(richPara.inlineSpans.any((s) => s.code), isTrue);
+    expect(
+      richPara.inlineSpans.any((s) => s.isFootnoteRef && s.href == '#fn1'),
+      isTrue,
+    );
+
+    final imageBlock =
+        doc.paragraphs.firstWhere((p) => p.kind == NativeBlockKind.image);
+    expect(imageBlock.imageSrc, 'OEBPS/images/fig1.png');
+    expect(imageBlock.imageAlt, 'Figure 1');
+
+    final tableBlock =
+        doc.paragraphs.firstWhere((p) => p.kind == NativeBlockKind.table);
+    expect(tableBlock.tableData, isNotNull);
+    expect(tableBlock.tableData!.columnCount, 2);
+    expect(tableBlock.tableData!.rows.length, 2);
+    expect(tableBlock.tableData!.rows.first.isHeaderRow, isTrue);
+
+    expect(doc.footnotes['fn1'], 'This is footnote one.');
+
+    // Paginate rich chapter and verify all blocks fit cleanly.
+    final spec = NativePageLayoutSpec.fromBookStyle(
+      style: BookStyle(fontSize: 1.2, lineHeight: 1.5),
+      columnWidth: 420,
+      columnHeight: 640,
+      alignment: TextAlignmentEnum.left,
+    );
+    final paginator = NativeChapterPaginator(document: doc, spec: spec);
+    final pages = paginator.paginateAll();
+    expect(pages, isNotEmpty);
+    final allKinds =
+        pages.expand((p) => p.segments).map((s) => s.kind).toSet();
+    expect(allKinds, contains(NativeBlockKind.image));
+    expect(allKinds, contains(NativeBlockKind.table));
+    expect(allKinds, contains(NativeBlockKind.horizontalRule));
+  });
+
+  testWidgets('NativeBookReaderView renders embedded image, table, and annotations from EPUB',
+      (tester) async {
+    // Minimal 1x1 transparent PNG.
+    final pngBytes = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',
+    );
+    final archive = Archive();
+    void addStr(String name, String content) {
+      final data = utf8.encode(content);
+      archive.addFile(ArchiveFile(name, data.length, data));
+    }
+
+    addStr('mimetype', 'application/epub+zip');
+    addStr(
+      'META-INF/container.xml',
+      '''<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>''',
+    );
+    addStr(
+      'OEBPS/content.opf',
+      '''<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Rich Test Book</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="pic" href="images/pic.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>''',
+    );
+    addStr(
+      'OEBPS/text/ch1.xhtml',
+      '''<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <h1>Rich Book Heading</h1>
+    <p>Highlight target phrase appears inside this paragraph.<a epub:type="noteref" href="#fn1">1</a></p>
+    <p><img src="../images/pic.png" alt="Sample Pic"/></p>
+    <table>
+      <thead><tr><th>Name</th><th>Score</th></tr></thead>
+      <tbody><tr><td>Alice</td><td>99</td></tr></tbody>
+    </table>
+    <aside epub:type="footnote" id="fn1"><p>Footnote explanation here.</p></aside>
+  </body>
+</html>''',
+    );
+    archive.addFile(ArchiveFile('OEBPS/images/pic.png', pngBytes.length, pngBytes));
+
+    final epubFile = File('${tempDir.path}/rich_book.epub')
+      ..writeAsBytesSync(ZipEncoder().encode(archive)!);
+
+    final engine = DefaultBookContentEngine(useIsolate: false);
+    final bookRef = BookRef(path: epubFile.path, format: BookFormat.epub);
+
+    // Verify BookContentEngine.readResource loads the embedded PNG bytes.
+    final loadedBytes = await tester.runAsync(
+      () => engine.readResource(bookRef, 'OEBPS/images/pic.png'),
+    );
+    expect(loadedBytes, equals(pngBytes));
+
+    final savedNote = BookNote(
+      id: 42,
+      bookId: 1,
+      content: 'Highlight target phrase',
+      cfi: 'epubcfi(/6/2!/4/2/1:0,/4/2/1:23)',
+      chapter: 'Rich Book Heading',
+      type: 'highlight',
+      color: 'FFD54F',
+      createTime: DateTime.now(),
+      updateTime: DateTime.now(),
+    );
+
+    final controller = NativeBookReaderController();
+    var loadEnded = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SizedBox(
+          width: 800,
+          height: 900,
+          child: NativeBookReaderView(
+            bookRef: bookRef,
+            controller: controller,
+            backgroundColor: Colors.white,
+            textColor: Colors.black,
+            bookStyle: BookStyle(fontSize: 1.2, lineHeight: 1.5),
+            pageTurnStyle: PageTurn.noAnimation,
+            engine: engine,
+            initialAnnotations: [savedNote],
+            onLoadEnd: () => loadEnded = true,
+            onError: (e) => fail('NativeBookReaderView error: $e'),
+          ),
+        ),
+      ),
+    );
+
+    for (var i = 0; i < 20 && (!loadEnded || find.byType(Image).evaluate().isEmpty); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(loadEnded, isTrue);
+    expect(find.byType(Table), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
+    expect(find.text('Alice'), findsOneWidget);
+
+    // Adding & removing annotations dynamically updates without throwing.
+    controller.addAnnotation(
+      BookNote(
+        id: 43,
+        bookId: 1,
+        content: 'this paragraph',
+        cfi: 'epubcfi(/6/2!/4/2/1:30,/4/2/1:44)',
+        chapter: 'Rich Book Heading',
+        type: 'underline',
+        color: '66BB6A',
+        createTime: DateTime.now(),
+        updateTime: DateTime.now(),
+      ),
+    );
+    await tester.pump();
+    controller.removeAnnotation(savedNote.cfi);
+    await tester.pump();
   });
 }
