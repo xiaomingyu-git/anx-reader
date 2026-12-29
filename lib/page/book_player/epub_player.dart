@@ -522,16 +522,22 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
     await _bridge?.initTts(fromCfi: fromCfi);
   }
 
-  TtsBookContext buildTtsBookContext() => TtsBookContext(
-        bookId: widget.book.id,
-        title: widget.book.title,
-        author: widget.book.author,
-        coverFullPath: widget.book.coverFullPath,
-        filePath: widget.book.fileFullPath,
-        initialCfi: cfi.isNotEmpty ? cfi : widget.book.lastReadPosition,
-        initialChapterTitle: chapterTitle,
-        persistProgress: widget.cfi == null,
-      );
+  TtsBookContext buildTtsBookContext({String? initialCfiOverride}) {
+    final override = initialCfiOverride?.trim();
+    final effectiveCfi = (override != null && override.isNotEmpty)
+        ? override
+        : (cfi.isNotEmpty ? cfi : widget.book.lastReadPosition);
+    return TtsBookContext(
+      bookId: widget.book.id,
+      title: widget.book.title,
+      author: widget.book.author,
+      coverFullPath: widget.book.coverFullPath,
+      filePath: widget.book.fileFullPath,
+      initialCfi: effectiveCfi,
+      initialChapterTitle: chapterTitle,
+      persistProgress: widget.cfi == null,
+    );
+  }
 
   void ttsStop() => _send(_bridge?.ttsStop());
 

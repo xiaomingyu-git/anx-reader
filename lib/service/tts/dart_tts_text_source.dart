@@ -13,8 +13,8 @@ class DartTtsTextSource implements TtsTextSource {
     int maxCachedChapters = 4,
     this.maxSegmentLength = 400,
     this.skipLocalLinks = true,
-  })  : _ownsEngine = engine == null,
-        _engine = engine ?? DefaultBookContentEngine(),
+  })  : _ownsEngine = false,
+        _engine = engine ?? sharedBookContentEngine,
         _sentenceCache = LruCache<int, List<TtsSentenceUnit>>(
           maxEntries: maxCachedChapters,
         );
@@ -68,6 +68,25 @@ class DartTtsTextSource implements TtsTextSource {
     String rawCfi,
     ParsedCfi parsed,
   ) {
+    if (sentences.isEmpty) return 0;
+
+    // Fast path for native-reader offset CFIs:
+    //   epubcfi(/6/N!/4/2/1:<offset>) or epubcfi(/6/N!,/4/2/1:<start>,/4/2/1:<end>)
+    final nativeOffsetMatch = RegExp(r'/4/2/1:(\d+)').firstMatch(rawCfi);
+    if (nativeOffsetMatch != null) {
+      final targetOffset = int.tryParse(nativeOffsetMatch.group(1)!);
+      if (targetOffset != null) {
+        if (targetOffset <= 0) return 0;
+        for (var i = 0; i < sentences.length; i++) {
+          final s = sentences[i];
+          if (s.charOffset + s.text.length > targetOffset) {
+            return i;
+          }
+        }
+        return sentences.length - 1;
+      }
+    }
+
     final hasLocalPath =
         parsed.isRange || (parsed.segments != null && parsed.segments!.length > 1);
     if (!hasLocalPath) return 0;

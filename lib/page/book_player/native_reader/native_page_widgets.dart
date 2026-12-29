@@ -64,6 +64,7 @@ class NativePageColumn extends StatefulWidget {
     this.onFootnoteTap,
     this.onLinkTap,
     this.onAnnotationTap,
+    this.onImageTap,
   });
 
   final NativePageSlice slice;
@@ -77,6 +78,7 @@ class NativePageColumn extends StatefulWidget {
   final void Function(String href, Offset globalPos)? onFootnoteTap;
   final ValueChanged<String>? onLinkTap;
   final void Function(BookNote note, Offset globalPos)? onAnnotationTap;
+  final VoidCallback? onImageTap;
 
   @override
   State<NativePageColumn> createState() => _NativePageColumnState();
@@ -171,6 +173,7 @@ class _NativePageColumnState extends State<NativePageColumn> {
           maxHeight: seg.allocatedHeight ?? 220.0,
           textColor: widget.textColor,
           backgroundColor: widget.backgroundColor,
+          onImageTap: widget.onImageTap,
         ),
       );
     }
@@ -392,6 +395,7 @@ class _NativeEmbeddedImageBlock extends StatefulWidget {
     required this.textColor,
     required this.backgroundColor,
     this.imageAlt,
+    this.onImageTap,
   });
 
   final BookRef bookRef;
@@ -401,6 +405,7 @@ class _NativeEmbeddedImageBlock extends StatefulWidget {
   final double maxHeight;
   final Color textColor;
   final Color backgroundColor;
+  final VoidCallback? onImageTap;
 
   @override
   State<_NativeEmbeddedImageBlock> createState() =>
@@ -552,7 +557,10 @@ class _NativeEmbeddedImageBlockState extends State<_NativeEmbeddedImageBlock> {
       );
     } else {
       content = GestureDetector(
-        onTap: () => _openLightbox(context, _bytes!),
+        onTap: () {
+          widget.onImageTap?.call();
+          _openLightbox(context, _bytes!);
+        },
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: imgHeight),
           child: Center(

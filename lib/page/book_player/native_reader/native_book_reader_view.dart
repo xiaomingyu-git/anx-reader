@@ -299,7 +299,13 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
       if (!mounted) return;
 
       var initialOffset = 0;
-      if (widget.initialPercentage > 0 && spineCount > 0) {
+      final nativeOffsetMatch = RegExp(r'/4/2/1:(\d+)').firstMatch(cfi);
+      if (nativeOffsetMatch != null) {
+        final parsedOffset = int.tryParse(nativeOffsetMatch.group(1)!);
+        if (parsedOffset != null) {
+          initialOffset = parsedOffset.clamp(0, doc.totalChars);
+        }
+      } else if (widget.initialPercentage > 0 && spineCount > 0) {
         // Estimate intra-chapter character offset from book percentage so
         // giant 1-2 chapter books resume right near the user's last spot.
         final chapterSpan = 1.0 / spineCount;
@@ -527,6 +533,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     final bookPct =
         ((_currentSpineIndex + localFrac) / _spineCount).clamp(0.0, 1.0);
 
+    final spineStep = (_currentSpineIndex + 1) * 2;
     widget.onRelocated?.call(
       NativeReadingLocation(
         spineIndex: _currentSpineIndex,
@@ -536,7 +543,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
         chapterCurrentPage: spreadPage.clamp(1, spreadTotal),
         chapterTotalPages: spreadTotal,
         bookPercentage: bookPct,
-        cfi: EpubCfiBuilder.fromSpineIndex(_currentSpineIndex),
+        cfi: 'epubcfi(/6/$spineStep!/4/2/1:$_currentCharOffset)',
       ),
     );
   }
@@ -1527,6 +1534,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                         onFootnoteTap: _handleFootnoteTap,
                         onLinkTap: goToHref,
                         onAnnotationTap: _handleAnnotationTap,
+                        onImageTap: () => _suppressNextTapUp = true,
                       ),
                     ),
                     const SizedBox(width: columnGap),
@@ -1546,6 +1554,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                               onFootnoteTap: _handleFootnoteTap,
                               onLinkTap: goToHref,
                               onAnnotationTap: _handleAnnotationTap,
+                              onImageTap: () => _suppressNextTapUp = true,
                             )
                           : const SizedBox.shrink(),
                     ),
@@ -1566,6 +1575,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
                     onFootnoteTap: _handleFootnoteTap,
                     onLinkTap: goToHref,
                     onAnnotationTap: _handleAnnotationTap,
+                    onImageTap: () => _suppressNextTapUp = true,
                   ),
                 ),
         ),
