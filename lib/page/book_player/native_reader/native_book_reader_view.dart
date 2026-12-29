@@ -212,12 +212,18 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
   final List<BookNote> _annotations = [];
   final Map<int, List<NativeAnnotationRange>> _resolvedAnnotations = {};
 
-  // Text selection state
-  final GlobalKey<SelectableRegionState> _selectionRegionKey =
-      GlobalKey<SelectableRegionState>();
+  // Text selection & raw pointer tracking (bypasses gesture-arena conflict
+  // between SelectionArea mouse-drag selection and tap/swipe page turning).
+  final FocusNode _selectionFocusNode = FocusNode();
   String _selectedPlainText = '';
+  int? _activePointerId;
+  PointerDeviceKind? _pointerDownKind;
   Offset? _pointerDownGlobal;
+  Offset? _pointerDownLocal;
   Offset? _pointerUpGlobal;
+  DateTime? _pointerDownTime;
+  bool _pointerMoved = false;
+  bool _hadSelectionOnDown = false;
   bool _suppressNextTapUp = false;
 
   @override
@@ -256,6 +262,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     _bgPaginateTimer?.cancel();
     widget.controller._detach(this);
     _turnAnim.dispose();
+    _selectionFocusNode.dispose();
     super.dispose();
   }
 
@@ -837,7 +844,9 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
   void clearSelection() {
     _selectedPlainText = '';
-    _selectionRegionKey.currentState?.clearSelection();
+    if (_selectionFocusNode.hasFocus) {
+      _selectionFocusNode.unfocus();
+    }
   }
 
   void setAnnotations(List<BookNote> notes) {
@@ -1222,43 +1231,57 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     }
   }
 
-  void _handleTapUp(TapUpDetails details, Size size) {
-    if (_suppressNextTapUp) {
-      _suppressNextTapUp = false;
+  void _handlePointerDown(PointerDownEvent event) {
+    // Ignore right-click / middle-click on mouse.
+    if (event.kind == PointerDeviceKind.mouse &&
+        event.buttons != kPrimaryButton) {
       return;
     }
-    if (_selectedPlainText.trim().isNotEmpty) {
-      clearSelection();
+    _activePointerId = event.pointer;
+    _pointerDownKind = event.kind;
+    _pointerDownGlobal = event.position;
+    _pointerDownLocal = event.localPosition;
+    _pointerUpGlobal = event.position;
+    _pointerDownTime = DateTime.now();
+    _pointerMoved = false;
+    _hadSelectionOnDown = _selectedPlainText.trim().isNotEmpty;
+    _suppressNextTapUp = false;
+  }
+
+  void _handlePointerMove(PointerMoveEvent event) {
+    if (event.pointer != _activePointerId || _pointerDownGlobal == null) {
       return;
     }
-    final x = details.localPosition.dx;
-    final ratio = x / math.max(1.0, size.width);
-    if (ratio < 0.30) {
-      unawaited(prevPage());
-    } else if (ratio > 0.70) {
-      unawaited(nextPage());
-    } else {
-      widget.onToggleMenu?.call();
+    final delta = event.position - _pointerDownGlobal!;
+    if (!_pointerMoved && delta.distance > 8.0) {
+      _pointerMoved = true;
     }
-  }
 
-  void _handleDragStart(DragStartDetails details) {
-    // Allow mouse drag on desktop to select text cleanly inside SelectionArea;
-    // keep interactive swipe page-turning for touch screens.
-    if (details.kind == PointerDeviceKind.mouse) return;
-    if (_loading || _currentSpread == null) return;
-    if (_pageTurnStyle == PageTurn.noAnimation) return;
-    _turnAnim.stop();
-    _transitionFromSpread = null;
-    _dragging = true;
-    _dragDeltaX = 0;
-    _dragDirection = 0;
-    _dragTargetSpread = null;
-  }
+    // Never intercept mouse drags: let SelectionArea own mouse drag-selection
+    // cleanly without any competing HorizontalDragGestureRecognizer.
+    if (_pointerDownKind != PointerDeviceKind.touch || _hadSelectionOnDown) {
+      return;
+    }
+    if (_loading ||
+        _currentSpread == null ||
+        _pageTurnStyle == PageTurn.noAnimation) {
+      return;
+    }
 
-  void _handleDragUpdate(DragUpdateDetails details) {
-    if (!_dragging || _currentSpread == null) return;
-    _dragDeltaX += details.delta.dx;
+    if (!_dragging) {
+      if (delta.dx.abs() > 14.0 && delta.dx.abs() > delta.dy.abs() * 1.2) {
+        _turnAnim.stop();
+        _transitionFromSpread = null;
+        _dragging = true;
+        _dragDeltaX = delta.dx;
+        _dragDirection = _dragDeltaX < 0 ? 1 : -1;
+        _dragTargetSpread = _previewAdjacentSpread(_dragDirection);
+        setState(() {});
+      }
+      return;
+    }
+
+    _dragDeltaX = delta.dx;
     final nextDir = _dragDeltaX < 0 ? 1 : -1;
     if (nextDir != _dragDirection) {
       _dragDirection = nextDir;
@@ -1267,25 +1290,90 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     setState(() {});
   }
 
-  void _handleDragEnd(DragEndDetails details, double viewportWidth) {
-    if (!_dragging) return;
-    final velocity = details.primaryVelocity ?? 0;
-    final commitForward =
-        _dragDeltaX < -viewportWidth * 0.18 || velocity < -350;
-    final commitBackward =
-        _dragDeltaX > viewportWidth * 0.18 || velocity > 350;
+  void _handlePointerUp(PointerUpEvent event, Size size) {
+    if (event.pointer != _activePointerId) return;
+    _activePointerId = null;
+    _pointerUpGlobal = event.position;
 
-    setState(() {
-      _dragging = false;
-      _dragDeltaX = 0;
-      _dragTargetSpread = null;
-      _dragDirection = 0;
+    if (_dragging) {
+      final elapsedMs = math.max(
+        1,
+        DateTime.now().difference(_pointerDownTime ?? DateTime.now()).inMilliseconds,
+      );
+      final velocity = (_dragDeltaX / elapsedMs) * 1000.0;
+      final commitForward =
+          _dragDeltaX < -size.width * 0.18 || velocity < -350;
+      final commitBackward =
+          _dragDeltaX > size.width * 0.18 || velocity > 350;
+
+      setState(() {
+        _dragging = false;
+        _dragDeltaX = 0;
+        _dragTargetSpread = null;
+        _dragDirection = 0;
+      });
+
+      if (commitForward) {
+        unawaited(nextPage());
+      } else if (commitBackward) {
+        unawaited(prevPage());
+      }
+      return;
+    }
+
+    final moved = _pointerMoved;
+    final hadSelection = _hadSelectionOnDown;
+    final localTap = _pointerDownLocal ?? event.localPosition;
+    final elapsedMs = DateTime.now()
+        .difference(_pointerDownTime ?? DateTime.now())
+        .inMilliseconds;
+
+    // Defer to microtask (not addPostFrameCallback, which never runs if no
+    // frame is scheduled) so SelectionArea and inline TapGestureRecognizers
+    // finish handling this pointer-up synchronously first.
+    Future.microtask(() {
+      if (!mounted) return;
+      if (_suppressNextTapUp) {
+        _suppressNextTapUp = false;
+        return;
+      }
+
+      final hasSelectionNow = _selectedPlainText.trim().isNotEmpty;
+      if (hasSelectionNow && (moved || !hadSelection)) {
+        _emitCurrentSelectionIfReady();
+        return;
+      }
+
+      if (moved) return;
+
+      if (hadSelection) {
+        clearSelection();
+        return;
+      }
+
+      if (elapsedMs > 500) return;
+
+      final ratio = localTap.dx / math.max(1.0, size.width);
+      if (ratio < 0.30) {
+        unawaited(prevPage());
+      } else if (ratio > 0.70) {
+        unawaited(nextPage());
+      } else {
+        widget.onToggleMenu?.call();
+      }
     });
+  }
 
-    if (commitForward) {
-      unawaited(nextPage());
-    } else if (commitBackward) {
-      unawaited(prevPage());
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (event.pointer != _activePointerId) return;
+    _activePointerId = null;
+    if (_dragging) {
+      setState(() {
+        _dragging = false;
+        _dragDeltaX = 0;
+        _dragTargetSpread = null;
+        _dragDirection = 0;
+      });
     }
   }
 
@@ -1551,33 +1639,19 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
         return Listener(
           behavior: HitTestBehavior.translucent,
-          onPointerDown: (event) {
-            _pointerDownGlobal = event.position;
-          },
-          onPointerUp: (event) {
-            _pointerUpGlobal = event.position;
-            if (_selectedPlainText.trim().isNotEmpty) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) _emitCurrentSelectionIfReady();
-              });
-            }
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapUp: (details) => _handleTapUp(details, size),
-            onHorizontalDragStart: _handleDragStart,
-            onHorizontalDragUpdate: _handleDragUpdate,
-            onHorizontalDragEnd: (details) => _handleDragEnd(details, size.width),
-            child: SelectionArea(
-              key: _selectionRegionKey,
-              contextMenuBuilder: (_, __) => const SizedBox.shrink(),
-              onSelectionChanged: (content) {
-                _selectedPlainText = content?.plainText ?? '';
-              },
-              child: ClipRect(
-                child: SizedBox.expand(
-                  child: _buildAnimatedPages(size),
-                ),
+          onPointerDown: _handlePointerDown,
+          onPointerMove: _handlePointerMove,
+          onPointerUp: (event) => _handlePointerUp(event, size),
+          onPointerCancel: _handlePointerCancel,
+          child: SelectionArea(
+            focusNode: _selectionFocusNode,
+            contextMenuBuilder: (_, __) => const SizedBox.shrink(),
+            onSelectionChanged: (content) {
+              _selectedPlainText = content?.plainText ?? '';
+            },
+            child: ClipRect(
+              child: SizedBox.expand(
+                child: _buildAnimatedPages(size),
               ),
             ),
           ),
