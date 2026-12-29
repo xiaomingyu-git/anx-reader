@@ -9,6 +9,7 @@ import 'package:anx_reader/widgets/common/reader_slider.dart';
 import 'package:anx_reader/widgets/reading_page/more_settings/page_turning/diagram.dart';
 import 'package:anx_reader/widgets/reading_page/more_settings/page_turning/page_turn_dropdown.dart';
 import 'package:anx_reader/widgets/reading_page/more_settings/page_turning/types_and_icons.dart';
+import 'package:anx_reader/widgets/reading_page/more_settings/reading_settings_list.dart';
 import 'package:anx_reader_ui/anx_ui.dart' as ui;
 import 'package:flutter/material.dart';
 
@@ -328,23 +329,21 @@ class _OtherSettingsState extends State<OtherSettings> {
       );
     }
 
-    return Container(
+    return ReadingSettingsList(
       padding: const EdgeInsets.all(8.0),
-      child: Column(
-        children: [
-          fullScreen(),
-          if (AnxPlatform.isAndroid) keyboardTurnPage(),
-          swapPageTurnArea(),
-          showMenuOnHover(),
-          if (AnxPlatform.isDesktop) keyboardShortcutTurnPage(),
-          autoAdjustReadingTheme(),
-          autoTranslateSelection(),
-          autoMarkSelection(),
-          autoSummaryPreviousContent(),
-          screenTimeout(),
-          pageTurningControl(),
-        ],
-      ),
+      children: [
+        fullScreen(),
+        if (AnxPlatform.isAndroid) keyboardTurnPage(),
+        swapPageTurnArea(),
+        showMenuOnHover(),
+        if (AnxPlatform.isDesktop) keyboardShortcutTurnPage(),
+        autoAdjustReadingTheme(),
+        autoTranslateSelection(),
+        autoMarkSelection(),
+        autoSummaryPreviousContent(),
+        screenTimeout(),
+        pageTurningControl(),
+      ],
     );
   }
 }

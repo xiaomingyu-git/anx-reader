@@ -42,7 +42,7 @@ void main() {
     await L10n.delegate.load(const Locale('en'));
     await L10n.delegate.load(const Locale('fa'));
   });
-  testWidgets('icon stroke updates on drag, persists and resets',
+  testWidgets('icon stroke updates on drag and persists without a reset button',
       (tester) async {
     SharedPreferences.setMockInitialValues(
         {'locale': 'en', 'themeMode': 'dark'});
@@ -91,17 +91,7 @@ void main() {
     await tester.ensureVisible(slider);
     expect(tester.widget<ReaderSlider>(slider).value,
         ui.AnxIconStrokeTheme.maxWidth);
-    await tester.ensureVisible(reset);
-    await tester.pumpAndSettle();
-    await tester.tap(reset);
-    await tester.pumpAndSettle();
-    expect(prefs.componentIconStrokeWidth, ui.AnxIconStrokeTheme.defaultWidth);
-    expect(tester.widget<ReaderSlider>(slider).value,
-        ui.AnxIconStrokeTheme.defaultWidth);
-    expect(
-      ui.AnxIconStrokeTheme.of(tester.element(preview)),
-      ui.AnxIconStrokeTheme.defaultWidth,
-    );
+    expect(reset, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -127,11 +117,7 @@ void main() {
     await tester.tapAt(rect.centerLeft + const Offset(16, 0));
     await tester.pumpAndSettle();
     expect(prefs.componentIconStrokeWidth, ui.AnxIconStrokeTheme.maxWidth);
-    await tester.ensureVisible(reset);
-    await tester.pumpAndSettle();
-    await tester.tap(reset);
-    await tester.pumpAndSettle();
-    expect(prefs.componentIconStrokeWidth, ui.AnxIconStrokeTheme.defaultWidth);
+    expect(reset, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -151,12 +137,15 @@ void main() {
 
     final radius = find.byKey(const ValueKey('component-radius-slider'));
     await tester.ensureVisible(radius);
+    expect(prefs.prefs.containsKey('componentRadius'), isFalse);
+    expect(tester.widget<ReaderSlider>(radius).value, 32);
+    expect(ui.AnxTheme.of(tester.element(radius)).cornerRadius, 32);
     final rect = tester.getRect(radius);
     final drag = await tester.startGesture(rect.center);
     await drag.moveTo(rect.centerLeft + const Offset(18, 0));
     await tester.pump();
     // Drag previews locally; it must not write global preferences yet.
-    expect(prefs.componentRadius, 20);
+    expect(prefs.componentRadius, ui.AnxTheme.defaultCornerRadius);
     await drag.up();
     await tester.pumpAndSettle();
     expect(prefs.componentRadius, 0);
@@ -173,6 +162,55 @@ void main() {
     await tester.ensureVisible(radius);
     expect(tester.widget<ReaderSlider>(radius).value, 0);
     expect(ui.AnxTheme.of(tester.element(radius)).cornerRadius, 0);
+  });
+
+  testWidgets('explicit old radius survives reload without a reset button',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'locale': 'en', 'componentRadius': 20.0});
+    final prefs = Prefs();
+    await prefs.initPrefs();
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(host(prefs, textScale: 1.6));
+    await tester.pumpAndSettle();
+    final radius = find.byKey(const ValueKey('component-radius-slider'));
+    final reset = find.byKey(const ValueKey('component-radius-reset'));
+    await tester.scrollUntilVisible(radius, 140);
+    await tester.pumpAndSettle();
+    expect(prefs.componentRadius, 20);
+    expect(tester.widget<ReaderSlider>(radius).value, 20);
+    expect(ui.AnxTheme.of(tester.element(radius)).cornerRadius, 20);
+
+    expect(reset, findsNothing);
+    await prefs.prefs.reload();
+    await prefs.initPrefs();
+    expect(prefs.componentRadius, 20);
+    prefs.componentRadius = -5;
+    expect(prefs.componentRadius, 0);
+    prefs.componentRadius = 55;
+    expect(prefs.componentRadius, 32);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('appearance labels omit brand terms across supported locales', () async {
+    for (final locale in L10n.supportedLocales) {
+      final strings = await L10n.delegate.load(locale);
+      for (final value in [
+        strings.componentHighMaterial,
+        strings.componentHighMaterialDescription
+      ]) {
+        expect(value, isNotEmpty, reason: locale.toLanguageTag());
+        expect(
+            value,
+            isNot(contains(
+                RegExp(r'Liquid Glass|Soft Glass', caseSensitive: false))),
+            reason: locale.toLanguageTag());
+      }
+    }
   });
 
   testWidgets('Liquid defaults on, ink and reduced motion override reversibly',

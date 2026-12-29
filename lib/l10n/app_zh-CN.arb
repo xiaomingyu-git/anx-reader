@@ -987,8 +987,8 @@
   "annotationColorRemovePresetTitle": "移除预设颜色",
   "annotationColorRemovePresetConfirm": "从快捷栏移除该预设颜色？已有的标注不会受影响。",
   "componentAppearance": "界面",
-  "componentHighMaterial": "高级材质 · Liquid Glass",
-  "componentHighMaterialDescription": "启用玻璃效果；关闭后使用渲染负担更低的 Soft Glass。",
+  "componentHighMaterial": "高级材质",
+  "componentHighMaterialDescription": "开启玻璃效果；关闭后使用渲染负担更低的材质。",
   "componentInkDescription": "使用高对比静态控件，关闭墨水屏后恢复原材质与动效偏好。",
   "componentMotion": "组件动效",
   "componentRadius": "组件圆角",
@@ -1004,5 +1004,13 @@
   "externalDictionaryEudicEs": "西班牙语助手",
   "externalDictionaryTip": "点击查词时，将选中的文本交给已安装的欧路家族词典 App。Android 上尝试浮窗查词；若无法打开词典，则将文本复制到剪贴板。",
   "contextMenuDictionary": "查词典",
-  "externalDictionaryCopyFallback": "无法打开词典 App，文本已复制到剪贴板。"
+  "externalDictionaryCopyFallback": "无法打开词典 App，文本已复制到剪贴板。",
+  "imageViewerTitle": "图片查看器",
+  "imageViewerZoomIn": "放大",
+  "imageViewerZoomOut": "缩小",
+  "imageViewerRotateLeft": "向左旋转",
+  "imageViewerRotateRight": "向右旋转",
+  "imageViewerFit": "适合窗口",
+  "imageViewerGestures": "双指缩放或旋转，双击放大或重置",
+  "imageViewerError": "无法显示此图片"
 }

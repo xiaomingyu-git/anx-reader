@@ -3,7 +3,6 @@ import 'package:anx_reader/enums/bookshelf_folder_style.dart';
 import 'package:anx_reader/l10n/generated/L10n.dart';
 import 'package:anx_reader/utils/env_var.dart';
 import 'package:anx_reader/widgets/common/anx_segmented_button.dart';
-import 'package:anx_reader/widgets/common/reader_component_theme.dart';
 import 'package:anx_reader/widgets/common/reader_dialog.dart';
 import 'package:anx_reader/widgets/common/reader_slider.dart';
 import 'package:anx_reader/widgets/settings/settings_section.dart';
@@ -141,8 +140,7 @@ class _AppearanceSettingState extends State<AppearanceSetting> {
                     max: 32,
                     divisions: 32,
                     format: (value) => '${value.round()} px',
-                    // Preview the thumb locally; only rebuild the global
-                    // theme once the pointer is released or a step is chosen.
+                    // Preview locally; rebuild the theme only on release.
                     onChangeEnd: (value) => Prefs().componentRadius = value,
                   ),
                 ),
@@ -164,40 +162,17 @@ class _AppearanceSettingState extends State<AppearanceSetting> {
                         onChanged: (value) =>
                             Prefs().componentIconStrokeWidth = value,
                       ),
-                      Wrap(
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        alignment: WrapAlignment.spaceBetween,
-                        spacing: 12,
-                        runSpacing: 8,
+                      const Row(
+                        key: ValueKey('component-icon-stroke-preview'),
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Row(
-                            key: ValueKey('component-icon-stroke-preview'),
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              ui.AnxLineIcon(ui.AnxGlyph.book),
-                              SizedBox(width: 12),
-                              ui.AnxLineIcon(ui.AnxGlyph.bookmark),
-                              SizedBox(width: 12),
-                              ui.AnxLineIcon(ui.AnxGlyph.headphones),
-                              SizedBox(width: 12),
-                              ui.AnxLineIcon(ui.AnxGlyph.settings),
-                            ],
-                          ),
-                          ReaderComponentTheme.ensure(
-                            context,
-                            ui.AnxButton(
-                              key:
-                                  const ValueKey('component-icon-stroke-reset'),
-                              label: L10n.of(context).commonReset,
-                              glyph: ui.AnxGlyph.restore,
-                              style: ui.AnxButtonStyle.secondary,
-                              onTap: Prefs().componentIconStrokeWidth ==
-                                      ui.AnxIconStrokeTheme.defaultWidth
-                                  ? null
-                                  : () => Prefs().componentIconStrokeWidth =
-                                      ui.AnxIconStrokeTheme.defaultWidth,
-                            ),
-                          ),
+                          ui.AnxLineIcon(ui.AnxGlyph.book),
+                          SizedBox(width: 12),
+                          ui.AnxLineIcon(ui.AnxGlyph.bookmark),
+                          SizedBox(width: 12),
+                          ui.AnxLineIcon(ui.AnxGlyph.headphones),
+                          SizedBox(width: 12),
+                          ui.AnxLineIcon(ui.AnxGlyph.settings),
                         ],
                       ),
                     ],

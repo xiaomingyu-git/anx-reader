@@ -1,6 +1,6 @@
-import 'dart:ui' show ImageFilter;
 import 'package:flutter/widgets.dart';
 import 'theme.dart';
+import 'material_surface.dart';
 
 enum PanelStyle { flat, raised, inset }
 
@@ -22,7 +22,8 @@ class AnxPanel extends StatelessWidget {
     final s = AnxTheme.of(context);
     final raised = style == PanelStyle.raised;
     final inset = style == PanelStyle.inset;
-    final glass = raised && s.liquid;
+    final glass =
+        raised && overlay && AnxMaterial.of(context) != AnxOptics.solid;
     final corner = overlay
         ? 30.0
         : raised
@@ -51,8 +52,8 @@ class AnxPanel extends StatelessWidget {
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
                 colors: [
-                  s.panel.withValues(alpha: overlay ? .94 : .82),
-                  s.panel.withValues(alpha: overlay ? .78 : .48),
+                  s.panel.withValues(alpha: overlay ? .89 : .82),
+                  s.panel.withValues(alpha: overlay ? .74 : .48),
                 ],
               )
             : null,
@@ -83,9 +84,11 @@ class AnxPanel extends StatelessWidget {
         ),
       ),
     );
-    if (glass) {
-      content = BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+    if (raised && overlay) {
+      content = AnxMaterialBackdrop(
+        radius: radius,
+        dim: s.dark ? .16 : 0,
+        fallbackSigma: 14,
         child: content,
       );
     }
@@ -134,11 +137,13 @@ Future<T?> showAnxDialog<T>(
 }) {
   final s = AnxTheme.of(context);
   final locale = Localizations.localeOf(context);
+  final canSample = AnxBackdropScope.allows(context);
   return Navigator.of(context).push(
     anxDialogRoute<T>(
       closeLabel: closeLabel,
-      motion: s.motion,
+      motion: AnxMaterial.motion(context),
       ink: s.ink,
+      liveBackdrop: AnxMaterial.of(context) != AnxOptics.solid,
       pageBuilder: (context, _, _) => Localizations.override(
         context: context,
         locale: locale,
@@ -148,20 +153,23 @@ Future<T?> showAnxDialog<T>(
           motion: s.motion,
           accentColor: s.accentColor,
           cornerRadius: s.cornerRadius,
-          child: SafeArea(
-            minimum: const EdgeInsets.all(22),
-            child: Padding(
-              padding: EdgeInsets.only(
-                bottom: MediaQuery.viewInsetsOf(context).bottom,
-              ),
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: maxWidth),
-                  child: SingleChildScrollView(
-                    physics: const ClampingScrollPhysics(),
-                    child: AnxPanel(
-                      overlay: true,
-                      child: Builder(builder: builder),
+          child: AnxBackdropScope(
+            canSample: canSample,
+            child: SafeArea(
+              minimum: const EdgeInsets.all(22),
+              child: Padding(
+                padding: EdgeInsets.only(
+                  bottom: MediaQuery.viewInsetsOf(context).bottom,
+                ),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxWidth),
+                    child: SingleChildScrollView(
+                      physics: const ClampingScrollPhysics(),
+                      child: AnxPanel(
+                        overlay: true,
+                        child: Builder(builder: builder),
+                      ),
                     ),
                   ),
                 ),
@@ -181,6 +189,7 @@ RawDialogRoute<T> anxDialogRoute<T>({
   required bool motion,
   required bool ink,
   required RoutePageBuilder pageBuilder,
+  bool liveBackdrop = false,
   bool barrierDismissible = true,
 }) {
   return RawDialogRoute<T>(
@@ -195,13 +204,16 @@ RawDialogRoute<T> anxDialogRoute<T>({
     transitionBuilder: (_, animation, _, child) {
       if (!motion) return child;
       final progress = animation.drive(CurveTween(curve: AnxMotion.settle));
-      return FadeTransition(
-        opacity: progress,
-        child: ScaleTransition(
-          scale: Tween(begin: .94, end: 1.0).animate(progress),
-          child: child,
-        ),
+      final scale = ScaleTransition(
+        scale: Tween(
+          begin: liveBackdrop ? .55 : .94,
+          end: 1.0,
+        ).animate(progress),
+        child: child,
       );
+      return liveBackdrop
+          ? scale
+          : FadeTransition(opacity: progress, child: scale);
     },
   );
 }

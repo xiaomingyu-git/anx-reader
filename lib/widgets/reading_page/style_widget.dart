@@ -9,7 +9,6 @@ import 'package:anx_reader/models/book_style.dart';
 import 'package:anx_reader/models/font_model.dart';
 import 'package:anx_reader/models/read_theme.dart';
 import 'package:anx_reader/page/book_player/epub_player.dart';
-import 'package:anx_reader/page/reading_page.dart';
 import 'package:anx_reader/page/settings_page/subpage/fonts.dart';
 import 'package:anx_reader/service/book_player/book_player_server.dart';
 import 'package:anx_reader/service/font.dart';
@@ -49,14 +48,20 @@ enum PageTurn {
 }
 
 class PageTurnStyleMenu extends StatelessWidget {
-  const PageTurnStyleMenu({super.key, required this.onSelected});
+  const PageTurnStyleMenu({
+    super.key,
+    required this.onSelected,
+    this.singleLineAnchor = false,
+  });
 
   final ValueChanged<PageTurn> onSelected;
+  final bool singleLineAnchor;
 
   @override
   Widget build(BuildContext context) {
     return ReaderDropdown<PageTurn>(
       label: L10n.of(context).readingPagePageTurningMethod,
+      singleLineAnchor: singleLineAnchor,
       value: Prefs().pageTurnStyle,
       options: {
         for (final value in PageTurn.values) value: value.getLabel(context),
@@ -102,22 +107,35 @@ class StyleWidgetState extends State<StyleWidget> {
           const SizedBox(height: 10),
           fontAndPageTurn(),
           const Divider(),
-          Row(
-            children: [
+          LayoutBuilder(builder: (context, constraints) {
+            final backgroundButton = OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+              ),
+              onPressed: () {
+                widget.setCurrentPage(const BgimgSelector());
+              },
+              icon: const ui.AnxLineIcon(ui.AnxGlyph.forward),
+              iconAlignment: IconAlignment.end,
+              label: Text(L10n.of(context).readingPageStyleBackground),
+            );
+            if (_stackControls(constraints, 300)) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  themeSelector(),
+                  const SizedBox(height: 6),
+                  backgroundButton,
+                ],
+              );
+            }
+            return Row(children: [
               Expanded(child: themeSelector()),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                ),
-                onPressed: () {
-                  widget.setCurrentPage(const BgimgSelector());
-                },
-                icon: const Icon(Icons.arrow_forward_ios),
-                iconAlignment: IconAlignment.end,
-                label: Text(L10n.of(context).readingPageStyleBackground),
-              )
-            ],
-          ),
+              const SizedBox(width: 8),
+              backgroundButton,
+            ]);
+          }),
+          const SizedBox(height: 8),
         ],
       ),
     );
@@ -179,58 +197,83 @@ class StyleWidgetState extends State<StyleWidget> {
       orElse: () => availableFonts.firstWhere((font) => font.name == 'book'),
     );
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: PageTurnStyleMenu(
-            onSelected: (value) {
-              epubPlayerKey.currentState!.changePageTurnStyle(value);
-              setState(() {});
-            },
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: ReaderDropdown<String>(
-            label: L10n.of(context).font,
-            value: selected.path,
-            options: {
-              for (final font in availableFonts) font.path: font.label,
-            },
-            optionGlyphs: {
-              for (final font in availableFonts)
-                if (font.name == 'download')
-                  font.path: ui.AnxGlyph.download
-                else if (font.name == 'newFont')
-                  font.path: ui.AnxGlyph.add,
-            },
-            onChanged: (path) async {
-              final font =
-                  availableFonts.firstWhere((font) => font.path == path);
-              if (font.name == 'newFont') {
-                widget.hideAppBarAndBottomBar(false);
-                await importFont();
-                if (mounted) setState(() {});
-                return;
-              } else if (font.name == 'download') {
-                widget.hideAppBarAndBottomBar(false);
-                await Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                      builder: (context) => const FontsSettingPage()),
-                );
-                if (mounted) setState(() {});
-                return;
-              }
-              epubPlayerKey.currentState!.changeFont(font);
-              Prefs().font = font;
-              setState(() {});
-            },
-          ),
-        ),
-      ],
+    return _responsivePair(
+      (stacked) => PageTurnStyleMenu(
+        singleLineAnchor: !stacked,
+        onSelected: (value) {
+          widget.epubPlayerKey.currentState!.changePageTurnStyle(value);
+          setState(() {});
+        },
+      ),
+      (stacked) => ReaderDropdown<String>(
+        singleLineAnchor: !stacked,
+        label: L10n.of(context).font,
+        value: selected.path,
+        options: {
+          for (final font in availableFonts) font.path: font.label,
+        },
+        actionOptions: {
+          for (final font in availableFonts)
+            if (font.name == 'download' || font.name == 'newFont') font.path,
+        },
+        optionGlyphs: {
+          for (final font in availableFonts)
+            if (font.name == 'download')
+              font.path: ui.AnxGlyph.download
+            else if (font.name == 'newFont')
+              font.path: ui.AnxGlyph.add,
+        },
+        onChanged: (path) async {
+          final font = availableFonts.firstWhere((font) => font.path == path);
+          if (font.name == 'newFont') {
+            widget.hideAppBarAndBottomBar(false);
+            await importFont();
+            if (mounted) setState(() {});
+            return;
+          } else if (font.name == 'download') {
+            widget.hideAppBarAndBottomBar(false);
+            await Navigator.push(
+              context,
+              MaterialPageRoute(builder: (context) => const FontsSettingPage()),
+            );
+            if (mounted) setState(() {});
+            return;
+          }
+          widget.epubPlayerKey.currentState!.changeFont(font);
+          Prefs().font = font;
+          setState(() {});
+        },
+      ),
+      minWidth: 290,
+      gap: 10,
     );
+  }
+
+  // Stack paired controls instead of squeezing their labels and touch targets
+  // when large accessibility text or narrow windows reduce usable width.
+  bool _stackControls(BoxConstraints constraints, double minWidth) =>
+      constraints.maxWidth <
+      minWidth * MediaQuery.textScalerOf(context).scale(1);
+
+  Widget _responsivePair(
+      Widget Function(bool stacked) first, Widget Function(bool stacked) second,
+      {required double minWidth, double gap = 0}) {
+    return LayoutBuilder(builder: (context, constraints) {
+      if (_stackControls(constraints, minWidth)) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [first(true), SizedBox(height: gap), second(true)],
+        );
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: first(false)),
+          SizedBox(width: gap),
+          Expanded(child: second(false)),
+        ],
+      );
+    });
   }
 
   Padding sliders() {
@@ -245,10 +288,10 @@ class StyleWidgetState extends State<StyleWidget> {
     );
   }
 
-  Row lineHeightAndParagraphSpacingSlider() {
-    bool enabled = !Prefs().useBookStyles;
-    return Row(
-      children: [
+  Widget lineHeightAndParagraphSpacingSlider() {
+    final enabled = !Prefs().useBookStyles;
+    return _responsivePair(
+      (_) => Row(children: [
         IconAndText(
           icon: const Icon(Icons.line_weight),
           text: L10n.of(context).readingPageLineSpacing,
@@ -272,6 +315,8 @@ class StyleWidgetState extends State<StyleWidget> {
               label: L10n.of(context).readingPageLineSpacing,
               format: (v) => (v / 3 * 10).round().toString()),
         ),
+      ]),
+      (_) => Row(children: [
         IconAndText(
           icon: const Icon(Icons.height),
           text: L10n.of(context).readingPageParagraphSpacing,
@@ -295,7 +340,8 @@ class StyleWidgetState extends State<StyleWidget> {
             format: (v) => (v / 5 * 10).round().toString(),
           ),
         ),
-      ],
+      ]),
+      minWidth: 300,
     );
   }
 

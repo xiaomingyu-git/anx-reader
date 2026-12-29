@@ -11,6 +11,7 @@ import 'package:anx_reader/page/reading_page.dart';
 import 'package:anx_reader/page/settings_page/subpage/fonts.dart';
 import 'package:anx_reader/widgets/common/anx_segmented_button.dart';
 import 'package:anx_reader/widgets/common/reader_slider.dart';
+import 'package:anx_reader/widgets/reading_page/more_settings/reading_settings_list.dart';
 import 'package:flutter/material.dart';
 import 'package:iconsx_plus/iconsx_plus.dart';
 
@@ -671,25 +672,23 @@ class _ReadingMoreSettingsState extends State<ReadingMoreSettings> {
       );
     }
 
-    return Container(
+    return ReadingSettingsList(
       padding: const EdgeInsets.all(18.0),
-      child: Column(
-        children: [
-          downloadFonts(),
-          const Divider(height: 20),
-          writingMode(),
-          translationMode(),
-          columnCount(),
-          columnThreshold(),
-          convertChinese(),
-          const Divider(height: 15),
-          codeHighlightTheme(),
-          const Divider(height: 15),
-          readingInfo(),
-          // const Divider(height: 8),
-          // bionicReading(),
-        ],
-      ),
+      children: [
+        downloadFonts(),
+        const Divider(height: 20),
+        writingMode(),
+        translationMode(),
+        columnCount(),
+        columnThreshold(),
+        convertChinese(),
+        const Divider(height: 15),
+        codeHighlightTheme(),
+        const Divider(height: 15),
+        readingInfo(),
+        // const Divider(height: 8),
+        // bionicReading(),
+      ],
     );
   }
 }

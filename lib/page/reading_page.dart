@@ -28,6 +28,9 @@ import 'package:anx_reader/utils/ui/status_bar.dart';
 import 'package:anx_reader/widgets/ai/ai_chat_stream.dart';
 import 'package:anx_reader/widgets/ai/ai_stream.dart';
 import 'package:anx_reader/widgets/reading_page/notes_widget.dart';
+import 'package:anx_reader/widgets/reading_page/reader_controls_overlay.dart';
+import 'package:anx_reader/widgets/reading_page/reader_image_overlay_layer.dart';
+import 'package:anx_reader/widgets/reading_page/widgets/bgimg_selector.dart';
 import 'package:anx_reader/models/reading_time.dart';
 import 'package:anx_reader/widgets/reading_page/progress_widget.dart';
 import 'package:anx_reader/service/tts/tts_handler.dart';
@@ -86,8 +89,9 @@ bool shouldHandleGlobalReaderKey({
   required bool isEditingText,
   required bool readerHasFocus,
   bool aiSplitVisible = false,
+  bool imageViewerVisible = false,
 }) {
-  if (!mounted || !bottomBarOffstage) return false;
+  if (!mounted || !bottomBarOffstage || imageViewerVisible) return false;
   if (!isCurrentRoute) return false;
   if (isDrawerOpen) return false;
   if (isEditingText || aiSplitVisible) return false;
@@ -114,6 +118,8 @@ class ReadingPageState extends ConsumerState<ReadingPage>
   late double _aiChatHeight;
   bool _isResizingAiChat = false;
   bool bookmarkExists = false;
+  String? _readerImage;
+  bool get isImageViewerOpen => _readerImage != null;
 
   late final FocusNode _readerFocusNode;
   // late final VolumeKeyBoard _volumeKeyBoard;
@@ -192,6 +198,7 @@ class ReadingPageState extends ConsumerState<ReadingPage>
   void requestReaderFocus() {
     if (!mounted ||
         !bottomBarOffstage ||
+        isImageViewerOpen ||
         ModalRoute.of(context)?.isCurrent != true ||
         (_scaffoldKey.currentState?.isDrawerOpen ?? false) ||
         _isEditingText()) {
@@ -263,6 +270,17 @@ class ReadingPageState extends ConsumerState<ReadingPage>
   bool _globalReaderKeyHandler(KeyEvent event) {
     if (!mounted) return false;
     final isCurrentRoute = ModalRoute.of(context)?.isCurrent == true;
+    // A native WebView may still own keyboard focus for a frame. Never turn
+    // a book page while its image overlay is visible, and let Escape close it.
+    if (isImageViewerOpen) {
+      if (isCurrentRoute &&
+          event is KeyDownEvent &&
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        closeReaderImage();
+        return true;
+      }
+      return false;
+    }
     final isDrawerOpen = _scaffoldKey.currentState?.isDrawerOpen ?? false;
     if (!shouldHandleGlobalReaderKey(
       mounted: mounted,
@@ -272,6 +290,7 @@ class ReadingPageState extends ConsumerState<ReadingPage>
       isEditingText: _isEditingText(),
       readerHasFocus: _readerFocusNode.hasFocus,
       aiSplitVisible: _aiChat != null,
+      imageViewerVisible: isImageViewerOpen,
     )) {
       return false;
     }
@@ -285,6 +304,7 @@ class ReadingPageState extends ConsumerState<ReadingPage>
       {bool requireFocus = true}) {
     if (!mounted ||
         !bottomBarOffstage ||
+        isImageViewerOpen ||
         ModalRoute.of(context)?.isCurrent != true ||
         (_scaffoldKey.currentState?.isDrawerOpen ?? false) ||
         _isEditingText()) {
@@ -415,7 +435,29 @@ class ReadingPageState extends ConsumerState<ReadingPage>
     setAwakeTimer(Prefs().awakeTime);
   }
 
+  /// Open in-place only for the current, unobstructed reader. Ignore delayed
+  /// or repeated image callbacks rather than stacking viewers or resetting one.
+  bool openReaderImage(String image) {
+    if (!mounted ||
+        isImageViewerOpen ||
+        !bottomBarOffstage ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        (_scaffoldKey.currentState?.isDrawerOpen ?? false)) {
+      return false;
+    }
+    _releaseReaderFocus();
+    setState(() => _readerImage = image);
+    return true;
+  }
+
+  void closeReaderImage() {
+    if (!mounted || !isImageViewerOpen) return;
+    setState(() => _readerImage = null);
+    _scheduleReaderFocus();
+  }
+
   void showBottomBar() {
+    if (isImageViewerOpen) return;
     setState(() {
       showStatusBarWithoutResize();
       bottomBarOffstage = false;
@@ -462,14 +504,16 @@ class ReadingPageState extends ConsumerState<ReadingPage>
     });
   }
 
-  Future<void> styleHandler(StateSetter modalSetState) async {
+  Future<void> styleHandler() async {
     List<ReadTheme> themes = await themeDao.selectThemes();
+    if (!mounted || bottomBarOffstage) return;
     setState(() {
       _currentPage = StyleWidget(
         themes: themes,
         epubPlayerKey: epubPlayerKey,
         setCurrentPage: (Widget page) {
-          modalSetState(() {
+          if (!mounted || bottomBarOffstage) return;
+          setState(() {
             _currentPage = page;
           });
         },
@@ -716,7 +760,7 @@ class ReadingPageState extends ConsumerState<ReadingPage>
 
     if (shouldShowAsPopup) {
       showReaderSheet<void>(
-          context: navigatorKey.currentContext!,
+          context: context,
           initialHeight: .8,
           liquidScrimOpacity: .15,
           fill: true,
@@ -799,151 +843,82 @@ class ReadingPageState extends ConsumerState<ReadingPage>
     Offstage controller = Offstage(
       offstage: bottomBarOffstage,
       child: PointerInterceptor(
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: GestureDetector(
-                  onTap: () {
-                    showOrHideAppBarAndBottomBar(false);
+        child: ReaderControlsOverlay(
+          onDismiss: hideBottomBar,
+          onContents: tocHandler,
+          onNotes: noteHandler,
+          onProgress: progressHandler,
+          onStyle: styleHandler,
+          onNarrate: ttsHandler,
+          panel: identical(_currentPage, empty) ? null : _currentPage,
+          panelOwnsScroll:
+              _currentPage is ReadingNotes || _currentPage is BgimgSelector,
+          appBar: AppBar(
+            backgroundColor: Colors.transparent,
+            surfaceTintColor: Colors.transparent,
+            title: Text(_book.title, overflow: TextOverflow.ellipsis),
+            leading: IconButton(
+              icon: const ui.AnxLineIcon(ui.AnxGlyph.back),
+              tooltip: MaterialLocalizations.of(context).backButtonTooltip,
+              onPressed: () {
+                // close reading page
+                Navigator.pop(context);
+              },
+            ),
+            actions: [
+              if (EnvVar.enableAIFeature) aiButton,
+              IconButton(
+                icon: const ui.AnxLineIcon(ui.AnxGlyph.copy),
+                tooltip: L10n.of(context).readingPageCopyChapterContent,
+                onPressed: () async {
+                  try {
+                    var content =
+                        await epubPlayerKey.currentState?.theChapterContent();
+                    var len = content?.length ?? 0;
+                    if (len > 0) {
+                      await Clipboard.setData(ClipboardData(text: content!));
+                    }
+                    AnxToast.show(
+                        L10n.of(context).readingPageCopiedCharacters(len));
+                  } catch (e) {
+                    AnxToast.show(
+                        L10n.of(context).readingPageErrorCopyingContent);
+                  }
+                },
+              ),
+              IconButton(
+                  tooltip: L10n.of(context).readingPageBookmark,
+                  onPressed: () {
+                    if (bookmarkExists) {
+                      epubPlayerKey.currentState!.removeAnnotation(
+                        epubPlayerKey.currentState!.bookmarkCfi,
+                      );
+                    } else {
+                      epubPlayerKey.currentState!.addBookmarkHere();
+                    }
                   },
-                  behavior: HitTestBehavior.opaque,
-                  onVerticalDragUpdate: (details) {},
-                  onVerticalDragEnd: (details) {},
-                  child: Container(
-                    color: Colors.black.withAlpha(30),
-                  )),
-            ),
-            Column(
-              children: [
-                AppBar(
-                  title: Text(_book.title, overflow: TextOverflow.ellipsis),
-                  leading: IconButton(
-                    icon: const ui.AnxLineIcon(ui.AnxGlyph.back),
-                    tooltip:
-                        MaterialLocalizations.of(context).backButtonTooltip,
-                    onPressed: () {
-                      // close reading page
-                      Navigator.pop(context);
-                    },
-                  ),
-                  actions: [
-                    if (EnvVar.enableAIFeature) aiButton,
-                    IconButton(
-                      icon: const ui.AnxLineIcon(ui.AnxGlyph.copy),
-                      tooltip: L10n.of(context).readingPageCopyChapterContent,
-                      onPressed: () async {
-                        try {
-                          var content = await epubPlayerKey.currentState
-                              ?.theChapterContent();
-                          var len = content?.length ?? 0;
-                          if (len > 0) {
-                            await Clipboard.setData(
-                                ClipboardData(text: content!));
-                          }
-                          AnxToast.show(L10n.of(context)
-                              .readingPageCopiedCharacters(len));
-                        } catch (e) {
-                          AnxToast.show(
-                              L10n.of(context).readingPageErrorCopyingContent);
-                        }
-                      },
+                  icon: bookmarkExists
+                      ? const ui.AnxLineIcon(ui.AnxGlyph.bookmarkFilled)
+                      : const ui.AnxLineIcon(ui.AnxGlyph.bookmark)),
+              IconButton(
+                tooltip: L10n.of(context).readingPageBookDetails,
+                icon: const ui.AnxLineIcon(ui.AnxGlyph.moreVertical),
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    CupertinoPageRoute(
+                      builder: (context) => BookDetail(book: widget.book),
                     ),
-                    IconButton(
-                        tooltip: L10n.of(context).readingPageBookmark,
-                        onPressed: () {
-                          if (bookmarkExists) {
-                            epubPlayerKey.currentState!.removeAnnotation(
-                              epubPlayerKey.currentState!.bookmarkCfi,
-                            );
-                          } else {
-                            epubPlayerKey.currentState!.addBookmarkHere();
-                          }
-                        },
-                        icon: bookmarkExists
-                            ? const ui.AnxLineIcon(ui.AnxGlyph.bookmarkFilled)
-                            : const ui.AnxLineIcon(ui.AnxGlyph.bookmark)),
-                    IconButton(
-                      tooltip: L10n.of(context).readingPageBookDetails,
-                      icon: const ui.AnxLineIcon(ui.AnxGlyph.moreVertical),
-                      onPressed: () {
-                        Navigator.push(
-                          context,
-                          CupertinoPageRoute(
-                            builder: (context) => BookDetail(book: widget.book),
-                          ),
-                        );
-                      },
-                    ),
-                  ],
-                ),
-                const Spacer(),
-                BottomSheet(
-                  onClosing: () {},
-                  enableDrag: false,
-                  builder: (context) => SafeArea(
-                    top: false,
-                    child: Container(
-                      constraints: const BoxConstraints(maxWidth: 600),
-                      child: StatefulBuilder(
-                        builder: (BuildContext context, StateSetter setState) {
-                          final hasContent = !identical(_currentPage, empty);
-                          return IntrinsicHeight(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hasContent)
-                                  Expanded(
-                                    child: _currentPage,
-                                  ),
-                                Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceAround,
-                                  children: [
-                                    IconButton(
-                                      icon: const ui.AnxLineIcon(
-                                          ui.AnxGlyph.contents),
-                                      onPressed: tocHandler,
-                                    ),
-                                    IconButton(
-                                      icon: const ui.AnxLineIcon(
-                                          ui.AnxGlyph.edit),
-                                      onPressed: noteHandler,
-                                    ),
-                                    IconButton(
-                                      icon: const ui.AnxLineIcon(
-                                          ui.AnxGlyph.usage),
-                                      onPressed: progressHandler,
-                                    ),
-                                    IconButton(
-                                      icon: const ui.AnxLineIcon(
-                                          ui.AnxGlyph.palette),
-                                      onPressed: () {
-                                        styleHandler(setState);
-                                      },
-                                    ),
-                                    IconButton(
-                                      icon: const ui.AnxLineIcon(
-                                          ui.AnxGlyph.headphones),
-                                      onPressed: ttsHandler,
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ],
+                  );
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
 
-    return Scaffold(
+    final readerScaffold = Scaffold(
       resizeToAvoidBottomInset: false,
       body: Hero(
         tag: widget.heroTag ??
@@ -1131,6 +1106,12 @@ class ReadingPageState extends ConsumerState<ReadingPage>
           ),
         ),
       ),
+    );
+    return ReaderImageOverlayLayer(
+      image: _readerImage,
+      bookName: _book.title,
+      onClose: closeReaderImage,
+      child: readerScaffold,
     );
   }
 }
