@@ -195,8 +195,6 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
   int _columnCount = 1;
   double _lastViewportWidth = 0;
   double _lastViewportHeight = 0;
-  Timer? _bgPaginateTimer;
-  int _bgPaginateGeneration = 0;
 
   _RenderedSpread? _currentSpread;
   _RenderedSpread? _transitionFromSpread;
@@ -265,7 +263,6 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
   @override
   void dispose() {
-    _bgPaginateTimer?.cancel();
     widget.controller._detach(this);
     _turnAnim.dispose();
     _selectionFocusNode.dispose();
@@ -407,48 +404,15 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     final cached = _paginators[spineIndex];
     if (cached != null && cached.spec == spec) return cached;
     final created = NativeChapterPaginator(document: doc, spec: spec);
-    // Normal chapters (< 80k chars) paginate synchronously in ~10-20 ms so the
-    // page count is 100% exact immediately; giant chapters paginate in small
-    // frame-budgeted chunks without blocking first paint.
+    // Normal chapters (<= 80k chars) paginate synchronously in ~10-20 ms for
+    // exact page counts; giant single-chapter books (> 80k chars, e.g. 4.6 MB
+    // TXT->EPUB) use pure O(1) on-demand viewport layout with a fixed stable
+    // page estimate so they never saturate the UI thread after opening.
     if (doc.totalChars <= 80000) {
       created.paginateAll();
-    } else {
-      _scheduleBackgroundPagination(spineIndex, created);
     }
     _paginators[spineIndex] = created;
     return created;
-  }
-
-  void _scheduleBackgroundPagination(
-    int spineIndex,
-    NativeChapterPaginator paginator,
-  ) {
-    _bgPaginateTimer?.cancel();
-    final gen = ++_bgPaginateGeneration;
-
-    void tick() {
-      if (!mounted || gen != _bgPaginateGeneration) return;
-      if (_paginators[spineIndex] != paginator) return;
-      final done = paginator.paginateStep(
-        budget: const Duration(milliseconds: 6),
-      );
-      if (done) {
-        if (mounted && spineIndex == _currentSpineIndex) {
-          // Snap current spread to the exact page index now that full layout
-          // for this viewport is complete.
-          _currentSpread = _buildSpreadAt(_currentSpineIndex, _currentCharOffset);
-          if (_currentSpread != null) {
-            _currentCharOffset = _currentSpread!.startCharOffset;
-          }
-          setState(() {});
-          _emitRelocated();
-        }
-        return;
-      }
-      _bgPaginateTimer = Timer(const Duration(milliseconds: 12), tick);
-    }
-
-    _bgPaginateTimer = Timer(const Duration(milliseconds: 16), tick);
   }
 
   _RenderedSpread? _buildSpreadAt(int spineIndex, int charOffset) {
@@ -1328,8 +1292,6 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     _columnCount = columns;
     _lastViewportWidth = size.width;
     _lastViewportHeight = size.height;
-    _bgPaginateTimer?.cancel();
-    _bgPaginateGeneration++;
     _paginators.clear();
 
     if (!_loading && _chapterDocs.containsKey(_currentSpineIndex)) {
