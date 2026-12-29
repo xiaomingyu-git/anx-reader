@@ -329,11 +329,11 @@ class _NativePageColumnState extends State<NativePageColumn> {
             runStyle = runStyle.copyWith(
               decoration: TextDecoration.underline,
               decorationColor: note.color,
-              decorationThickness: 2.0,
+              decorationThickness: 2.5,
             );
           } else {
             runStyle = runStyle.copyWith(
-              backgroundColor: note.color.withValues(alpha: 0.34),
+              backgroundColor: note.color.withValues(alpha: 0.42),
             );
           }
         }

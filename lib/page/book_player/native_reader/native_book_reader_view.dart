@@ -141,6 +141,7 @@ class NativeBookReaderView extends StatefulWidget {
     this.onTextSelected,
     this.onAnnotationTap,
     this.onFootnoteTap,
+    this.onSelectionCleared,
   });
 
   final BookRef bookRef;
@@ -162,6 +163,10 @@ class NativeBookReaderView extends StatefulWidget {
   final void Function(BookNote note, Rect normalizedRect, String? contextText)?
       onAnnotationTap;
   final void Function(String footnoteText, Rect normalizedRect)? onFootnoteTap;
+
+  /// Called when selection is cleared or user taps the reading surface to
+  /// dismiss an open context menu. Returns `true` if an overlay was dismissed.
+  final bool Function()? onSelectionCleared;
 
   @override
   State<NativeBookReaderView> createState() => _NativeBookReaderViewState();
@@ -538,6 +543,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
   Future<void> nextPage() async {
     if (_loading || _currentSpread == null) return;
+    widget.onSelectionCleared?.call();
     final doc = _chapterDocs[_currentSpineIndex];
     if (doc == null) return;
 
@@ -559,6 +565,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
 
   Future<void> prevPage() async {
     if (_loading || _currentSpread == null) return;
+    widget.onSelectionCleared?.call();
 
     if (_currentSpread!.startCharOffset > 0) {
       final prev = _buildSpreadBackward(
@@ -884,26 +891,58 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     for (final note in _annotations) {
       if (note.type == 'bookmark') continue;
       int? noteSpine;
-      int? cfiOffsetHint;
+      int? cfiStartHint;
+      int? cfiEndHint;
       try {
         final parsed = EpubCfiBuilder.parse(note.cfi);
         noteSpine = EpubCfiBuilder.toSpineIndex(parsed);
-        // Extract fast offset hint from native-generated CFIs like
-        // epubcfi(/6/4!/4/2/1:120,/4/2/1:150).
-        final match = RegExp(r':(\d+)').firstMatch(note.cfi);
-        if (match != null) {
-          cfiOffsetHint = int.tryParse(match.group(1)!);
-        }
       } catch (_) {}
+      if (noteSpine == null) {
+        final spineMatch = RegExp(r'/6/(\d+)!').firstMatch(note.cfi);
+        if (spineMatch != null) {
+          final step = int.tryParse(spineMatch.group(1)!);
+          if (step != null && step >= 2 && step.isEven) {
+            noteSpine = step ~/ 2 - 1;
+          }
+        }
+      }
+      final nativeRangeMatch =
+          RegExp(r'/4/2/1:(\d+),/4/2/1:(\d+)').firstMatch(note.cfi);
+      if (nativeRangeMatch != null) {
+        cfiStartHint = int.tryParse(nativeRangeMatch.group(1)!);
+        cfiEndHint = int.tryParse(nativeRangeMatch.group(2)!);
+      } else {
+        final singleOffset = RegExp(r':(\d+)').firstMatch(note.cfi);
+        if (singleOffset != null) {
+          cfiStartHint = int.tryParse(singleOffset.group(1)!);
+        }
+      }
+
       if (noteSpine != null && noteSpine != spineIndex) continue;
 
-      final content = note.content.trim();
-      if (content.isEmpty) continue;
-      final found = _findTextOffsetInDoc(
-        doc,
-        content,
-        hintOffset: cfiOffsetHint,
-      );
+      final content = note.content.replaceAll('\u3000', '').trim();
+      if (content.isEmpty && (cfiStartHint == null || cfiEndHint == null)) {
+        continue;
+      }
+
+      var found = content.isNotEmpty
+          ? _findTextOffsetInDoc(
+              doc,
+              content,
+              hintOffset: cfiStartHint,
+            )
+          : null;
+
+      if (found == null &&
+          cfiStartHint != null &&
+          cfiEndHint != null &&
+          cfiEndHint > cfiStartHint) {
+        final clampedStart = cfiStartHint.clamp(0, doc.totalChars);
+        final clampedEnd = cfiEndHint.clamp(clampedStart, doc.totalChars);
+        if (clampedEnd > clampedStart) {
+          found = (clampedStart, clampedEnd);
+        }
+      }
       if (found == null) continue;
 
       resolved.add(
@@ -1004,7 +1043,8 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     final start = found?.$1 ?? spread.startCharOffset;
     final end = found?.$2 ?? math.min(doc.totalChars, start + raw.length);
     final spineStep = (_currentSpineIndex + 1) * 2;
-    final cfi = 'epubcfi(/6/$spineStep!/4/2/1:$start,/4/2/1:$end)';
+    // Standard 2-comma EPUB range CFI: epubcfi(parent,start,end)
+    final cfi = 'epubcfi(/6/$spineStep!,/4/2/1:$start,/4/2/1:$end)';
     final normRect = _selectionNormalizedRect();
     final ctxText = _extractContextAround(doc, start, end);
 
@@ -1121,11 +1161,50 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
     int? hintOffset,
   }) {
     if (needle.isEmpty || doc.paragraphs.isEmpty) return null;
-    final lowerNeedle = needle.toLowerCase();
+    final cleaned = needle.replaceAll('\u3000', '').trim();
+    if (cleaned.isEmpty) return null;
     final hintPara =
         hintOffset != null ? doc.paragraphIndexForOffset(hintOffset) : 0;
 
-    // Search near hint first for O(1) TTS highlight alignment.
+    // Multi-paragraph selection (contains newline): match first line in para i
+    // and last line in para j >= i.
+    if (cleaned.contains('\n')) {
+      final lines = cleaned
+          .split(RegExp(r'\r?\n'))
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toList();
+      if (lines.length >= 2) {
+        final firstLower = lines.first.toLowerCase();
+        final lastLower = lines.last.toLowerCase();
+        for (var delta = 0; delta < doc.paragraphs.length; delta++) {
+          for (final sign in delta == 0 ? const [0] : const [1, -1]) {
+            final idx = hintPara + sign * delta;
+            if (idx < 0 || idx >= doc.paragraphs.length) continue;
+            final pFirst = doc.paragraphs[idx];
+            final firstHit = pFirst.text.toLowerCase().indexOf(firstLower);
+            if (firstHit < 0) continue;
+            final maxLookahead = math.min(
+              doc.paragraphs.length - 1,
+              idx + lines.length + 2,
+            );
+            for (var j = idx + 1; j <= maxLookahead; j++) {
+              final pLast = doc.paragraphs[j];
+              final lastHit = pLast.text.toLowerCase().indexOf(lastLower);
+              if (lastHit >= 0) {
+                return (
+                  pFirst.startOffset + firstHit,
+                  pLast.startOffset + lastHit + lines.last.length,
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    final lowerNeedle = cleaned.toLowerCase();
+    // Search near hint first for O(1) TTS/annotation alignment.
     for (var delta = 0; delta < doc.paragraphs.length; delta++) {
       for (final sign in delta == 0 ? const [0] : const [1, -1]) {
         final idx = hintPara + sign * delta;
@@ -1134,7 +1213,7 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
         final hit = p.text.toLowerCase().indexOf(lowerNeedle);
         if (hit >= 0) {
           final start = p.startOffset + hit;
-          return (start, start + needle.length);
+          return (start, start + cleaned.length);
         }
       }
     }
@@ -1347,6 +1426,12 @@ class _NativeBookReaderViewState extends State<NativeBookReaderView>
       if (moved) return;
 
       if (hadSelection) {
+        clearSelection();
+        widget.onSelectionCleared?.call();
+        return;
+      }
+
+      if (widget.onSelectionCleared?.call() == true) {
         clearSelection();
         return;
       }

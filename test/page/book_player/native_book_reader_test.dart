@@ -8,6 +8,7 @@ import 'package:anx_reader/models/book_style.dart';
 import 'package:anx_reader/models/toc_item.dart';
 import 'package:anx_reader/page/book_player/native_reader/native_book_reader_view.dart';
 import 'package:anx_reader/page/book_player/native_reader/native_chapter_paginator.dart';
+import 'package:anx_reader/page/book_player/native_reader/native_page_widgets.dart';
 import 'package:anx_reader/service/book_content/book_content.dart';
 import 'package:anx_reader/widgets/reading_page/style_widget.dart';
 import 'package:archive/archive.dart';
@@ -442,8 +443,9 @@ void main() {
 
     final controller = NativeBookReaderController();
     final locations = <NativeReadingLocation>[];
-    final selections = <String>[];
+    final selections = <NativeTextSelection>[];
     var menuToggled = 0;
+    var overlayOpen = false;
     var loadEnded = false;
 
     await tester.pumpWidget(
@@ -461,7 +463,15 @@ void main() {
             engine: DefaultBookContentEngine(useIsolate: false),
             onRelocated: locations.add,
             onToggleMenu: () => menuToggled++,
-            onTextSelected: (sel) => selections.add(sel.text),
+            onTextSelected: (sel) {
+              selections.add(sel);
+              overlayOpen = true;
+            },
+            onSelectionCleared: () {
+              final wasOpen = overlayOpen;
+              overlayOpen = false;
+              return wasOpen;
+            },
             onLoadEnd: () => loadEnded = true,
             onError: (e) => fail('NativeBookReaderView error: $e'),
           ),
@@ -525,7 +535,61 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(selections, isNotEmpty);
-    expect(selections.last.trim(), isNotEmpty);
+    expect(selections.last.text.trim(), isNotEmpty);
+    // Standard 2-comma EPUB range CFI must parse back to spine 0.
+    expect(
+      EpubCfiBuilder.toSpineIndex(EpubCfiBuilder.parse(selections.last.cfi)),
+      equals(0),
+    );
+    expect(overlayOpen, isTrue);
+    expect(locations.last.charOffset, equals(page1Offset));
+
+    // 5. Adding highlight for the selected range renders colored TextSpan background.
+    controller.addAnnotation(
+      BookNote(
+        id: 101,
+        bookId: 1,
+        content: selections.last.text,
+        cfi: selections.last.cfi,
+        chapter: 'Mouse Test Chapter',
+        type: 'highlight',
+        color: 'FFD700',
+        createTime: DateTime.now(),
+        updateTime: DateTime.now(),
+      ),
+    );
+    await tester.pump();
+
+    bool spanHasBg(InlineSpan span) {
+      if (span is TextSpan) {
+        if (span.style?.backgroundColor != null) return true;
+        if (span.children != null) {
+          for (final child in span.children!) {
+            if (spanHasBg(child)) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    bool hasColoredHighlightSpan() {
+      for (final widget in tester.widgetList<RichText>(find.byType(RichText))) {
+        if (spanHasBg(widget.text)) return true;
+      }
+      return false;
+    }
+
+    expect(hasColoredHighlightSpan(), isTrue);
+
+    // 6. Clicking outside clears selection and dismisses the context menu overlay
+    // without accidentally turning the page.
+    await tester.pump(const Duration(seconds: 1));
+    await mouse.moveTo(const Offset(720, 300));
+    await mouse.down(const Offset(720, 300));
+    await mouse.up();
+    await tester.pump();
+    await tester.pump();
+    expect(overlayOpen, isFalse);
     expect(locations.last.charOffset, equals(page1Offset));
 
     await mouse.removePointer();

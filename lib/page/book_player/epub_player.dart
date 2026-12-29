@@ -1549,6 +1549,20 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
             Axis.horizontal,
           );
         },
+        onSelectionCleared: () {
+          if (!mounted) return false;
+          if (_selectionClearLocked) {
+            _selectionClearPending = true;
+            return false;
+          }
+          final hadOverlay = contextMenuEntry != null;
+          _lastSelectionContextText = null;
+          if (hadOverlay) {
+            removeOverlay();
+            restoreReaderFocus();
+          }
+          return hadOverlay;
+        },
         onLoadEnd: () {
           widget.onLoadEnd();
           unawaited(
