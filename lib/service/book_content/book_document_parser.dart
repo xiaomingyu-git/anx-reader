@@ -123,6 +123,18 @@ Uint8List? _readHeaderSafely(String filePath) {
   }
 }
 
+/// Returns true when [filePath] has a `.pdf` extension (case-insensitive).
+bool isPdfFilePath(String filePath) =>
+    p.extension(filePath).toLowerCase() == '.pdf';
+
+/// Returns the supported pure-Dart [BookFormat], or `null` for PDF and
+/// unsupported formats.
+BookFormat? detectSupportedNativeBookFormat(String filePath) {
+  if (isPdfFilePath(filePath)) return null;
+  final format = detectBookFormat(filePath);
+  return format == BookFormat.unknown ? null : format;
+}
+
 /// Opens a book using the appropriate pure-Dart format parser.
 Future<ParsedBookDocument> openParsedBookDocument(
   String filePath, {

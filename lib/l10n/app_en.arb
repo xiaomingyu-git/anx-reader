@@ -684,6 +684,8 @@
   "notes": "Notes",
   "eBookProcess": "E-book conversion",
   "chapterSplitting": "Chapter splitting",
+  "settingsAdvancedUseNativeBookEngine": "Native Book Content Engine (Beta)",
+  "settingsAdvancedUseNativeBookEngineDesc": "Use pure-Dart parser for EPUB/FB2/MOBI/AZW3 import, background TTS, and closed-book AI search. PDF stays on WebView with automatic fallback on errors.",
   "deleteCustomRule": "Delete custom rule",
   "removeRule": "Remove \"{name}\"?",
   "invalidPattern": "Invalid pattern",

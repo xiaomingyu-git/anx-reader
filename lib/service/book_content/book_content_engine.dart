@@ -43,6 +43,13 @@ final class _BookIndexCache {
   final Map<String, int> hrefToSpineIndex;
 }
 
+BookContentEngine? _sharedBookContentEngine;
+
+/// Lazily initialized shared [BookContentEngine] reused across import, search,
+/// and chapter content repositories so bounded LRU caches stay warm.
+BookContentEngine get sharedBookContentEngine =>
+    _sharedBookContentEngine ??= DefaultBookContentEngine();
+
 /// Pure-Dart [BookContentEngine] supporting EPUB (incl. TXT->EPUB), FB2, MOBI,
 /// and AZW3 with bounded LRU chapter caching and background [Isolate] parsing
 /// and streaming keyword search.
@@ -511,18 +518,21 @@ Future<void> _executeSearch({
       final isDoneByLimit = emittedChapters >= options.maxResults;
       if (isDoneByLimit) return;
 
-      final plainText = SentenceSegmenter.extractPlainTextFromMarkup(
-        section.markup,
-        preferHtml: section.preferHtml,
-        skipLocalLinks: false,
-      );
+      final xmlDoc = section.markup.trim().isEmpty
+          ? null
+          : XmlDoc.parseXhtmlOrHtml(
+              section.markup,
+              preferHtml: section.preferHtml,
+            );
+      final plainText = xmlDoc == null
+          ? ''
+          : SentenceSegmenter.extractPlainText(xmlDoc, skipLocalLinks: false);
       final chapterCfi =
           section.cfi ?? EpubCfiBuilder.fromSpineIndex(section.spineIndex);
 
       final matches = _findMatchesInText(
         plainText: plainText,
-        rawMarkup: section.markup,
-        preferHtml: section.preferHtml,
+        xmlDoc: xmlDoc,
         needle: needle,
         keywordLength: keyword.length,
         spineIndex: section.spineIndex,
@@ -578,8 +588,7 @@ Future<void> _executeSearch({
 
 List<BookSearchMatch> _findMatchesInText({
   required String plainText,
-  required String rawMarkup,
-  required bool preferHtml,
+  required XmlDoc? xmlDoc,
   required String needle,
   required int keywordLength,
   required int spineIndex,
@@ -590,7 +599,8 @@ List<BookSearchMatch> _findMatchesInText({
   if (plainText.isEmpty || needle.isEmpty) return const [];
   final haystack = options.matchCase ? plainText : plainText.toLowerCase();
   final matches = <BookSearchMatch>[];
-  List<TtsSentenceUnit>? cachedSentences;
+  _ChapterDomTextIndex? domIndex;
+  var domSearchCursor = 0;
 
   var pos = 0;
   while (matches.length < options.maxSnippetsPerChapter) {
@@ -602,9 +612,15 @@ List<BookSearchMatch> _findMatchesInText({
     final rawPreStart = math.max(0, hit - ctxLen);
     final rawPostEnd = math.min(plainText.length, end + ctxLen);
 
-    var pre = plainText.substring(rawPreStart, hit).replaceAll(RegExp(r'\s+'), ' ').trimLeft();
+    var pre = plainText
+        .substring(rawPreStart, hit)
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trimLeft();
     var matchText = plainText.substring(hit, end);
-    var post = plainText.substring(end, rawPostEnd).replaceAll(RegExp(r'\s+'), ' ').trimRight();
+    var post = plainText
+        .substring(end, rawPostEnd)
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trimRight();
 
     if (rawPreStart > 0 && pre.isNotEmpty) {
       pre = '…$pre';
@@ -626,26 +642,33 @@ List<BookSearchMatch> _findMatchesInText({
       }
     }
 
-    // Lazily segment the chapter only when there is at least one hit so we can
-    // attach an accurate DOM CFI aligned with `foliate-js`.
-    cachedSentences ??= SentenceSegmenter(skipLocalLinks: false).segmentDocument(
-      XmlDoc.parseXhtmlOrHtml(rawMarkup, preferHtml: preferHtml),
-      spineIndex: spineIndex,
-      chapterTitle: chapterTitle,
-      spineCfi: chapterCfi,
-    );
-    final matchCfi = _locateMatchCfi(
-          sentences: cachedSentences,
-          matchText: matchText,
-          charOffset: hit,
-        ) ??
-        chapterCfi;
+    // Lazily index DOM text nodes only when there is at least one hit, and
+    // compute exact range CFIs ONLY for the matched snippets (avoiding full
+    // chapter sentence segmentation on multi-megabyte single-chapter books).
+    String? matchCfi;
+    if (xmlDoc != null) {
+      domIndex ??= _ChapterDomTextIndex.build(
+        xmlDoc,
+        matchCase: options.matchCase,
+      );
+      final located = domIndex.locateNext(
+        needle: needle,
+        keywordLength: keywordLength,
+        startOffset: domSearchCursor,
+        spineIndex: spineIndex,
+        chapterCfi: chapterCfi,
+      );
+      if (located != null) {
+        matchCfi = located.cfi;
+        domSearchCursor = located.nextCursor;
+      }
+    }
 
     matches.add(
       BookSearchMatch(
         spineIndex: spineIndex,
         chapterTitle: chapterTitle,
-        cfi: matchCfi,
+        cfi: matchCfi ?? chapterCfi,
         pre: pre,
         match: matchText,
         post: post,
@@ -658,27 +681,114 @@ List<BookSearchMatch> _findMatchesInText({
   return matches;
 }
 
-String? _locateMatchCfi({
-  required List<TtsSentenceUnit> sentences,
-  required String matchText,
-  required int charOffset,
-}) {
-  if (sentences.isEmpty) return null;
-  final normalizedMatch = matchText.toLowerCase();
-  TtsSentenceUnit? bestByOffset;
-  var bestDistance = 1 << 30;
-  for (final s in sentences) {
-    final sEnd = s.charOffset + s.text.length;
-    if (s.text.toLowerCase().contains(normalizedMatch)) {
-      if (charOffset >= s.charOffset && charOffset <= sEnd + 8) {
-        return s.cfi;
-      }
-      final dist = (charOffset - s.charOffset).abs();
-      if (dist < bestDistance) {
-        bestDistance = dist;
-        bestByOffset = s;
+const Set<String> _searchIgnoredTags = {
+  'script',
+  'style',
+  'head',
+  'noscript',
+  'template',
+  'svg',
+  'math',
+  'rt',
+  'rp',
+};
+
+final class _DomTextSpan {
+  const _DomTextSpan(this.start, this.end, this.node);
+  final int start;
+  final int end;
+  final XmlText node;
+}
+
+final class _ChapterDomTextIndex {
+  _ChapterDomTextIndex._({
+    required this.root,
+    required this.haystack,
+    required this.spans,
+  });
+
+  final XmlEl? root;
+  final String haystack;
+  final List<_DomTextSpan> spans;
+
+  static _ChapterDomTextIndex build(XmlDoc doc, {required bool matchCase}) {
+    final body = doc.body ?? doc.documentElement;
+    final buffer = StringBuffer();
+    final spans = <_DomTextSpan>[];
+    var offset = 0;
+
+    void walk(XmlNode node) {
+      if (node is XmlEl) {
+        if (_searchIgnoredTags.contains(node.localName.toLowerCase())) return;
+        for (final child in node.children) {
+          walk(child);
+        }
+      } else if (node is XmlText) {
+        final data = node.value;
+        if (data.isEmpty) return;
+        final start = offset;
+        offset += data.length;
+        buffer.write(data);
+        spans.add(_DomTextSpan(start, offset, node));
       }
     }
+
+    walk(body);
+    final raw = buffer.toString();
+    return _ChapterDomTextIndex._(
+      root: doc.documentElement,
+      haystack: matchCase ? raw : raw.toLowerCase(),
+      spans: spans,
+    );
   }
-  return bestByOffset?.cfi ?? sentences.first.cfi;
+
+  ({String cfi, int nextCursor})? locateNext({
+    required String needle,
+    required int keywordLength,
+    required int startOffset,
+    required int spineIndex,
+    required String chapterCfi,
+  }) {
+    if (spans.isEmpty || startOffset >= haystack.length) return null;
+    final hit = haystack.indexOf(needle, startOffset);
+    if (hit < 0) return null;
+    final end = math.min(hit + keywordLength, haystack.length);
+
+    final startSpan = _findSpan(hit);
+    final endSpan = _findSpan(math.max(hit, end - 1));
+    if (startSpan == null || endSpan == null) return null;
+
+    final startLocal = hit - startSpan.start;
+    final endLocal = math.min(end - endSpan.start, endSpan.node.value.length);
+
+    try {
+      final cfi = EpubCfiBuilder.buildRangeFromNodes(
+        CfiEndpoint(node: startSpan.node, offset: startLocal),
+        CfiEndpoint(node: endSpan.node, offset: endLocal),
+        spineCfi: chapterCfi,
+        spineIndex: spineIndex,
+        root: root,
+      );
+      return (cfi: cfi, nextCursor: hit + math.max(1, keywordLength));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _DomTextSpan? _findSpan(int offset) {
+    var lo = 0;
+    var hi = spans.length - 1;
+    while (lo <= hi) {
+      final mid = (lo + hi) >> 1;
+      final span = spans[mid];
+      if (offset < span.start) {
+        hi = mid - 1;
+      } else if (offset >= span.end) {
+        lo = mid + 1;
+      } else {
+        return span;
+      }
+    }
+    return null;
+  }
 }

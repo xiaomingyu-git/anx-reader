@@ -633,6 +633,8 @@
   "notes": "笔记",
   "eBookProcess": "电子书转换",
   "chapterSplitting": "分章设置",
+  "settingsAdvancedUseNativeBookEngine": "原生书籍内容引擎（实验性）",
+  "settingsAdvancedUseNativeBookEngineDesc": "使用纯 Dart 引擎处理 EPUB/FB2/MOBI/AZW3 导入、后台朗读和闭书 AI 搜索；PDF 保持 WebView 通道，异常时自动回退。",
   "deleteCustomRule": "删除自定义规则",
   "removeRule": "删除“{name}”？",
   "invalidPattern": "正则表达式无效",

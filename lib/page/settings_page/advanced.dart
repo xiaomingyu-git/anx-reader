@@ -55,6 +55,17 @@ class _AdvancedSettingState extends State<AdvancedSetting> {
         SettingsSection(
           title: Text(L10n.of(context).eBookProcess),
           tiles: [
+            SettingsTile.switchTile(
+              leading: const Icon(Icons.bolt_outlined),
+              title: Text(L10n.of(context).settingsAdvancedUseNativeBookEngine),
+              description: Text(
+                  L10n.of(context).settingsAdvancedUseNativeBookEngineDesc),
+              initialValue: Prefs().useNativeBookEngine,
+              onToggle: (value) {
+                Prefs().useNativeBookEngine = value;
+                setState(() {});
+              },
+            ),
             SettingsTile.navigation(
               leading: const Icon(Icons.auto_stories_outlined),
               title: Text(L10n.of(context).chapterSplitting),

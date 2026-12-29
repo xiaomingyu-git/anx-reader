@@ -618,6 +618,8 @@
   "notes": "筆記",
   "eBookProcess": "電子書轉換",
   "chapterSplitting": "章節分割",
+  "settingsAdvancedUseNativeBookEngine": "原生書籍內容引擎（實驗性）",
+  "settingsAdvancedUseNativeBookEngineDesc": "使用純 Dart 引擎處理 EPUB/FB2/MOBI/AZW3 匯入、背景朗讀與閉書 AI 搜尋；PDF 維持 WebView 通道，異常時自動回退。",
   "deleteCustomRule": "刪除自訂規則",
   "removeRule": "是否刪除「{name}」？",
   "invalidPattern": "無效的正則表達式",
