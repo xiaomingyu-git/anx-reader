@@ -1,0 +1,1298 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:anx_reader/config/shared_preference_provider.dart';
+import 'package:anx_reader/models/book_style.dart';
+import 'package:anx_reader/models/toc_item.dart';
+import 'package:anx_reader/page/book_player/native_reader/native_chapter_paginator.dart';
+import 'package:anx_reader/service/book_content/book_content.dart';
+import 'package:anx_reader/utils/log/common.dart';
+import 'package:anx_reader/widgets/reading_page/style_widget.dart';
+import 'package:flutter/material.dart';
+
+/// Snapshot of the current reading position emitted by [NativeBookReaderView].
+class NativeReadingLocation {
+  const NativeReadingLocation({
+    required this.spineIndex,
+    required this.charOffset,
+    required this.chapterTitle,
+    required this.chapterHref,
+    required this.chapterCurrentPage,
+    required this.chapterTotalPages,
+    required this.bookPercentage,
+    required this.cfi,
+  });
+
+  final int spineIndex;
+  final int charOffset;
+  final String chapterTitle;
+  final String chapterHref;
+  final int chapterCurrentPage;
+  final int chapterTotalPages;
+  final double bookPercentage;
+  final String cfi;
+}
+
+class _RenderedSpread {
+  const _RenderedSpread({
+    required this.spineIndex,
+    required this.left,
+    this.right,
+  });
+
+  final int spineIndex;
+  final NativePageSlice left;
+  final NativePageSlice? right;
+
+  int get startCharOffset => left.startCharOffset;
+  int get endCharOffset => right?.endCharOffset ?? left.endCharOffset;
+}
+
+/// Controller exposing imperative navigation, style, search, and TTS highlight
+/// commands on a mounted [NativeBookReaderView].
+class NativeBookReaderController {
+  _NativeBookReaderViewState? _state;
+
+  bool get isAttached => _state != null && _state!.mounted;
+
+  void _attach(_NativeBookReaderViewState state) {
+    _state = state;
+  }
+
+  void _detach(_NativeBookReaderViewState state) {
+    if (identical(_state, state)) {
+      _state = null;
+    }
+  }
+
+  Future<void> nextPage() => _state?.nextPage() ?? Future.value();
+  Future<void> prevPage() => _state?.prevPage() ?? Future.value();
+  Future<void> nextChapter() => _state?.nextChapter() ?? Future.value();
+  Future<void> prevChapter() => _state?.prevChapter() ?? Future.value();
+
+  Future<void> goToHref(String href) =>
+      _state?.goToHref(href) ?? Future.value();
+
+  Future<void> goToCfi(
+    String cfi, {
+    int? spineIndex,
+    int? charOffset,
+    String? highlightText,
+  }) =>
+      _state?.goToCfi(
+        cfi,
+        spineIndex: spineIndex,
+        charOffset: charOffset,
+        highlightText: highlightText,
+      ) ??
+      Future.value();
+
+  Future<void> goToPercentage(double fraction) =>
+      _state?.goToPercentage(fraction) ?? Future.value();
+
+  Future<void> highlightTtsUnit(TtsSentenceUnit unit) =>
+      _state?.highlightTtsUnit(unit) ?? Future.value();
+
+  void clearHighlight() => _state?.clearHighlight();
+
+  void updateStyle(BookStyle style) => _state?.updateStyle(style);
+  void updateTheme({required Color backgroundColor, required Color textColor}) =>
+      _state?.updateTheme(
+        backgroundColor: backgroundColor,
+        textColor: textColor,
+      );
+  void updatePageTurnStyle(PageTurn style) =>
+      _state?.updatePageTurnStyle(style);
+
+  String currentChapterPlainText() => _state?.currentChapterPlainText() ?? '';
+  String previousContent(int count) => _state?.previousContent(count) ?? '';
+}
+
+/// Pure-Flutter "paginate first, render only visible page" reader surface
+/// backed directly by [BookContentEngine] (zero WebView, O(1) GPU/memory).
+class NativeBookReaderView extends StatefulWidget {
+  const NativeBookReaderView({
+    super.key,
+    required this.bookRef,
+    required this.controller,
+    required this.backgroundColor,
+    required this.textColor,
+    required this.bookStyle,
+    required this.pageTurnStyle,
+    this.initialCfi,
+    this.initialPercentage = 0.0,
+    this.engine,
+    this.onTocLoaded,
+    this.onRelocated,
+    this.onToggleMenu,
+    this.onLoadEnd,
+    this.onError,
+  });
+
+  final BookRef bookRef;
+  final NativeBookReaderController controller;
+  final Color backgroundColor;
+  final Color textColor;
+  final BookStyle bookStyle;
+  final PageTurn pageTurnStyle;
+  final String? initialCfi;
+  final double initialPercentage;
+  final BookContentEngine? engine;
+  final ValueChanged<List<TocItem>>? onTocLoaded;
+  final ValueChanged<NativeReadingLocation>? onRelocated;
+  final VoidCallback? onToggleMenu;
+  final VoidCallback? onLoadEnd;
+  final ValueChanged<Object>? onError;
+
+  @override
+  State<NativeBookReaderView> createState() => _NativeBookReaderViewState();
+}
+
+class _NativeBookReaderViewState extends State<NativeBookReaderView>
+    with SingleTickerProviderStateMixin {
+  late BookStyle _style;
+  late Color _bgColor;
+  late Color _fgColor;
+  late PageTurn _pageTurnStyle;
+
+  BookContentEngine get _engine => widget.engine ?? sharedBookContentEngine;
+
+  int _spineCount = 0;
+  int _currentSpineIndex = 0;
+  int _currentCharOffset = 0;
+  bool _loading = true;
+  bool _notifiedLoadEnd = false;
+  String? _errorMessage;
+
+  final Map<int, NativeChapterDocument> _chapterDocs = {};
+  final Map<int, NativeChapterPaginator> _paginators = {};
+  NativePageLayoutSpec? _layoutSpec;
+  int _columnCount = 1;
+  double _lastViewportWidth = 0;
+  double _lastViewportHeight = 0;
+  Timer? _bgPaginateTimer;
+  int _bgPaginateGeneration = 0;
+
+  _RenderedSpread? _currentSpread;
+  _RenderedSpread? _transitionFromSpread;
+  int _transitionDirection = 1; // +1 forward, -1 backward
+  late final AnimationController _turnAnim;
+
+  // Interactive horizontal drag state
+  bool _dragging = false;
+  double _dragDeltaX = 0;
+  _RenderedSpread? _dragTargetSpread;
+  int _dragDirection = 0;
+
+  // Active highlight (TTS or search jump)
+  int? _highlightSpineIndex;
+  int? _highlightStart;
+  int? _highlightEnd;
+
+  @override
+  void initState() {
+    super.initState();
+    _style = widget.bookStyle;
+    _bgColor = widget.backgroundColor;
+    _fgColor = widget.textColor;
+    _pageTurnStyle = widget.pageTurnStyle;
+    _turnAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 240),
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && mounted) {
+          setState(() {
+            _transitionFromSpread = null;
+          });
+        }
+      });
+    widget.controller._attach(this);
+    unawaited(_initializeBook());
+  }
+
+  @override
+  void didUpdateWidget(covariant NativeBookReaderView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller)) {
+      oldWidget.controller._detach(this);
+      widget.controller._attach(this);
+    }
+  }
+
+  @override
+  void dispose() {
+    _bgPaginateTimer?.cancel();
+    widget.controller._detach(this);
+    _turnAnim.dispose();
+    super.dispose();
+  }
+
+  Future<void> _initializeBook() async {
+    try {
+      final spineCount = await _engine.getSpineCount(widget.bookRef);
+      final toc = await _engine.readToc(widget.bookRef);
+      if (!mounted) return;
+      _spineCount = spineCount;
+      widget.onTocLoaded?.call(toc);
+
+      var initialSpine = 0;
+      final cfi = widget.initialCfi?.trim() ?? '';
+      if (cfi.isNotEmpty) {
+        try {
+          final parsed = EpubCfiBuilder.parse(cfi);
+          final parsedSpine = EpubCfiBuilder.toSpineIndex(parsed);
+          if (parsedSpine != null && parsedSpine >= 0 && parsedSpine < spineCount) {
+            initialSpine = parsedSpine;
+          }
+        } catch (_) {}
+      } else if (widget.initialPercentage > 0 && spineCount > 0) {
+        initialSpine = (widget.initialPercentage * spineCount)
+            .floor()
+            .clamp(0, spineCount - 1);
+      }
+
+      final doc = await _ensureChapterDocument(initialSpine);
+      if (!mounted) return;
+
+      var initialOffset = 0;
+      if (widget.initialPercentage > 0 && spineCount > 0) {
+        // Estimate intra-chapter character offset from book percentage so
+        // giant 1-2 chapter books resume right near the user's last spot.
+        final chapterSpan = 1.0 / spineCount;
+        final chapterStartPct = initialSpine * chapterSpan;
+        final localFraction =
+            ((widget.initialPercentage - chapterStartPct) / chapterSpan)
+                .clamp(0.0, 0.999);
+        initialOffset = (localFraction * doc.totalChars).round();
+        // Snap to paragraph start for clean first-line alignment.
+        if (doc.paragraphs.isNotEmpty) {
+          initialOffset =
+              doc.paragraphs[doc.paragraphIndexForOffset(initialOffset)].startOffset;
+        }
+      }
+
+      _currentSpineIndex = initialSpine;
+      _currentCharOffset = initialOffset;
+      _loading = false;
+
+      if (_layoutSpec != null) {
+        _rebuildCurrentSpread(animate: false);
+      } else {
+        setState(() {});
+      }
+      _notifyLoadEndOnce();
+    } catch (error, stackTrace) {
+      AnxLog.severe('NativeBookReaderView init failed: $error\n$stackTrace');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _errorMessage = error.toString();
+      });
+      widget.onError?.call(error);
+    }
+  }
+
+  void _notifyLoadEndOnce() {
+    if (_notifiedLoadEnd) return;
+    _notifiedLoadEnd = true;
+    widget.onLoadEnd?.call();
+  }
+
+  Future<NativeChapterDocument> _ensureChapterDocument(int spineIndex) async {
+    final existing = _chapterDocs[spineIndex];
+    if (existing != null) return existing;
+
+    final chapter = await _engine.readChapter(widget.bookRef, spineIndex);
+    final doc = NativeChapterDocument.fromPlainText(
+      spineIndex: spineIndex,
+      title: chapter.title,
+      href: chapter.href,
+      plainText: chapter.plainText,
+    );
+    _chapterDocs[spineIndex] = doc;
+    // Keep at most 4 chapter documents in memory.
+    while (_chapterDocs.length > 4) {
+      final evictKey = _chapterDocs.keys.firstWhere(
+        (k) => k != _currentSpineIndex,
+        orElse: () => _chapterDocs.keys.first,
+      );
+      _chapterDocs.remove(evictKey);
+      _paginators.remove(evictKey);
+    }
+    return doc;
+  }
+
+  NativeChapterPaginator? _paginatorFor(int spineIndex) {
+    final spec = _layoutSpec;
+    final doc = _chapterDocs[spineIndex];
+    if (spec == null || doc == null) return null;
+    final cached = _paginators[spineIndex];
+    if (cached != null && cached.spec == spec) return cached;
+    final created = NativeChapterPaginator(document: doc, spec: spec);
+    // Normal chapters (< 80k chars) paginate synchronously in ~10-20 ms so the
+    // page count is 100% exact immediately; giant chapters paginate in small
+    // frame-budgeted chunks without blocking first paint.
+    if (doc.totalChars <= 80000) {
+      created.paginateAll();
+    } else {
+      _scheduleBackgroundPagination(spineIndex, created);
+    }
+    _paginators[spineIndex] = created;
+    return created;
+  }
+
+  void _scheduleBackgroundPagination(
+    int spineIndex,
+    NativeChapterPaginator paginator,
+  ) {
+    _bgPaginateTimer?.cancel();
+    final gen = ++_bgPaginateGeneration;
+
+    void tick() {
+      if (!mounted || gen != _bgPaginateGeneration) return;
+      if (_paginators[spineIndex] != paginator) return;
+      final done = paginator.paginateStep(
+        budget: const Duration(milliseconds: 6),
+      );
+      if (done) {
+        if (mounted && spineIndex == _currentSpineIndex) {
+          // Snap current spread to the exact page index now that full layout
+          // for this viewport is complete.
+          _currentSpread = _buildSpreadAt(_currentSpineIndex, _currentCharOffset);
+          if (_currentSpread != null) {
+            _currentCharOffset = _currentSpread!.startCharOffset;
+          }
+          setState(() {});
+          _emitRelocated();
+        }
+        return;
+      }
+      _bgPaginateTimer = Timer(const Duration(milliseconds: 12), tick);
+    }
+
+    _bgPaginateTimer = Timer(const Duration(milliseconds: 16), tick);
+  }
+
+  _RenderedSpread? _buildSpreadAt(int spineIndex, int charOffset) {
+    final paginator = _paginatorFor(spineIndex);
+    if (paginator == null) return null;
+    if (paginator.isExactComplete && paginator.exactPages.isNotEmpty) {
+      final rawIdx = paginator.exactPageIndexForOffset(charOffset);
+      final leftIdx = _columnCount >= 2 ? (rawIdx ~/ 2) * 2 : rawIdx;
+      final left = paginator.exactPages[leftIdx];
+      final right = (_columnCount >= 2 && leftIdx + 1 < paginator.exactPages.length)
+          ? paginator.exactPages[leftIdx + 1]
+          : null;
+      return _RenderedSpread(spineIndex: spineIndex, left: left, right: right);
+    }
+    final left = paginator.layoutPageForward(charOffset);
+    NativePageSlice? right;
+    if (_columnCount >= 2 &&
+        left.endCharOffset < paginator.document.totalChars) {
+      final candidate = paginator.layoutPageForward(left.endCharOffset);
+      if (!candidate.isEmpty) {
+        right = candidate;
+      }
+    }
+    return _RenderedSpread(spineIndex: spineIndex, left: left, right: right);
+  }
+
+  _RenderedSpread? _buildSpreadBackward(int spineIndex, int beforeCharOffset) {
+    final paginator = _paginatorFor(spineIndex);
+    if (paginator == null || beforeCharOffset <= 0) return null;
+    if (paginator.isExactComplete && paginator.exactPages.isNotEmpty) {
+      final currentIdx = paginator.exactPageIndexForOffset(beforeCharOffset);
+      final currentSpreadIdx = _columnCount >= 2 ? (currentIdx ~/ 2) : currentIdx;
+      // If beforeCharOffset is at chapter end (entering from next chapter), show
+      // the last spread of this chapter.
+      final targetSpreadIdx = beforeCharOffset >= paginator.document.totalChars
+          ? (_columnCount >= 2
+              ? (paginator.exactPages.length - 1) ~/ 2
+              : paginator.exactPages.length - 1)
+          : currentSpreadIdx - 1;
+      if (targetSpreadIdx < 0) return null;
+      final leftIdx = _columnCount >= 2 ? targetSpreadIdx * 2 : targetSpreadIdx;
+      final left = paginator.exactPages[leftIdx];
+      final right = (_columnCount >= 2 && leftIdx + 1 < paginator.exactPages.length)
+          ? paginator.exactPages[leftIdx + 1]
+          : null;
+      return _RenderedSpread(spineIndex: spineIndex, left: left, right: right);
+    }
+    if (_columnCount >= 2) {
+      final right = paginator.layoutPageBackward(beforeCharOffset);
+      if (right == null) return null;
+      if (right.startCharOffset > 0) {
+        final left = paginator.layoutPageBackward(right.startCharOffset);
+        if (left != null) {
+          return _RenderedSpread(
+            spineIndex: spineIndex,
+            left: left,
+            right: right,
+          );
+        }
+      }
+      return _RenderedSpread(spineIndex: spineIndex, left: right);
+    }
+    final prev = paginator.layoutPageBackward(beforeCharOffset);
+    if (prev == null) return null;
+    return _RenderedSpread(spineIndex: spineIndex, left: prev);
+  }
+
+  void _rebuildCurrentSpread({required bool animate, int direction = 1}) {
+    final previous = _currentSpread;
+    final next = _buildSpreadAt(_currentSpineIndex, _currentCharOffset);
+    if (next == null) return;
+    _currentCharOffset = next.startCharOffset;
+
+    if (animate &&
+        previous != null &&
+        _pageTurnStyle != PageTurn.noAnimation) {
+      _transitionFromSpread = previous;
+      _transitionDirection = direction;
+      _currentSpread = next;
+      _turnAnim.forward(from: 0.0);
+    } else {
+      _transitionFromSpread = null;
+      _turnAnim.value = 1.0;
+      _currentSpread = next;
+    }
+
+    setState(() {});
+    _emitRelocated();
+  }
+
+  void _emitRelocated() {
+    final doc = _chapterDocs[_currentSpineIndex];
+    final paginator = _paginatorFor(_currentSpineIndex);
+    if (doc == null || paginator == null || _spineCount <= 0) return;
+
+    final rawPage = paginator.pageNumberForOffset(_currentCharOffset);
+    final rawTotal = paginator.totalPages;
+    final spreadPage =
+        _columnCount >= 2 ? ((rawPage - 1) ~/ 2) + 1 : rawPage;
+    final spreadTotal =
+        _columnCount >= 2 ? math.max(1, (rawTotal / 2).ceil()) : rawTotal;
+
+    final localFrac =
+        (_currentCharOffset / math.max(1, doc.totalChars)).clamp(0.0, 1.0);
+    final bookPct =
+        ((_currentSpineIndex + localFrac) / _spineCount).clamp(0.0, 1.0);
+
+    widget.onRelocated?.call(
+      NativeReadingLocation(
+        spineIndex: _currentSpineIndex,
+        charOffset: _currentCharOffset,
+        chapterTitle: doc.title,
+        chapterHref: doc.href,
+        chapterCurrentPage: spreadPage.clamp(1, spreadTotal),
+        chapterTotalPages: spreadTotal,
+        bookPercentage: bookPct,
+        cfi: EpubCfiBuilder.fromSpineIndex(_currentSpineIndex),
+      ),
+    );
+  }
+
+  Future<void> nextPage() async {
+    if (_loading || _currentSpread == null) return;
+    final doc = _chapterDocs[_currentSpineIndex];
+    if (doc == null) return;
+
+    final nextOffset = _currentSpread!.endCharOffset;
+    if (nextOffset < doc.totalChars) {
+      _currentCharOffset = nextOffset;
+      _rebuildCurrentSpread(animate: true, direction: 1);
+      return;
+    }
+
+    if (_currentSpineIndex + 1 < _spineCount) {
+      await _ensureChapterDocument(_currentSpineIndex + 1);
+      if (!mounted) return;
+      _currentSpineIndex += 1;
+      _currentCharOffset = 0;
+      _rebuildCurrentSpread(animate: true, direction: 1);
+    }
+  }
+
+  Future<void> prevPage() async {
+    if (_loading || _currentSpread == null) return;
+
+    if (_currentSpread!.startCharOffset > 0) {
+      final prev = _buildSpreadBackward(
+        _currentSpineIndex,
+        _currentSpread!.startCharOffset,
+      );
+      if (prev != null) {
+        final previous = _currentSpread;
+        _currentCharOffset = prev.startCharOffset;
+        if (previous != null && _pageTurnStyle != PageTurn.noAnimation) {
+          _transitionFromSpread = previous;
+          _transitionDirection = -1;
+          _currentSpread = prev;
+          _turnAnim.forward(from: 0.0);
+        } else {
+          _transitionFromSpread = null;
+          _currentSpread = prev;
+        }
+        setState(() {});
+        _emitRelocated();
+        return;
+      }
+    }
+
+    if (_currentSpineIndex > 0) {
+      final targetSpine = _currentSpineIndex - 1;
+      final prevDoc = await _ensureChapterDocument(targetSpine);
+      if (!mounted) return;
+      final tailSpread = _buildSpreadBackward(targetSpine, prevDoc.totalChars);
+      final previous = _currentSpread;
+      _currentSpineIndex = targetSpine;
+      _currentCharOffset = tailSpread?.startCharOffset ?? 0;
+      final next = tailSpread ?? _buildSpreadAt(targetSpine, 0);
+      if (next == null) return;
+      if (previous != null && _pageTurnStyle != PageTurn.noAnimation) {
+        _transitionFromSpread = previous;
+        _transitionDirection = -1;
+        _currentSpread = next;
+        _turnAnim.forward(from: 0.0);
+      } else {
+        _transitionFromSpread = null;
+        _currentSpread = next;
+      }
+      setState(() {});
+      _emitRelocated();
+    }
+  }
+
+  Future<void> nextChapter() async {
+    if (_currentSpineIndex + 1 >= _spineCount) return;
+    await _ensureChapterDocument(_currentSpineIndex + 1);
+    if (!mounted) return;
+    _currentSpineIndex += 1;
+    _currentCharOffset = 0;
+    _rebuildCurrentSpread(animate: true, direction: 1);
+  }
+
+  Future<void> prevChapter() async {
+    if (_currentSpineIndex <= 0) return;
+    await _ensureChapterDocument(_currentSpineIndex - 1);
+    if (!mounted) return;
+    _currentSpineIndex -= 1;
+    _currentCharOffset = 0;
+    _rebuildCurrentSpread(animate: true, direction: -1);
+  }
+
+  Future<void> goToHref(String href) async {
+    final trimmed = href.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      final doc = await openParsedBookDocument(
+        widget.bookRef.path,
+        formatHint: widget.bookRef.format,
+      );
+      int? targetSpine;
+      try {
+        targetSpine = doc.resolveHref(trimmed);
+      } finally {
+        await doc.close();
+      }
+      if (targetSpine == null || targetSpine < 0 || targetSpine >= _spineCount) {
+        return;
+      }
+      await _ensureChapterDocument(targetSpine);
+      if (!mounted) return;
+      _currentSpineIndex = targetSpine;
+      _currentCharOffset = 0;
+      _rebuildCurrentSpread(animate: false);
+    } catch (error) {
+      AnxLog.warning('NativeBookReaderView goToHref failed: $error');
+    }
+  }
+
+  Future<void> goToCfi(
+    String cfi, {
+    int? spineIndex,
+    int? charOffset,
+    String? highlightText,
+  }) async {
+    final trimmed = cfi.trim();
+    if (_spineCount <= 0) return;
+
+    var targetSpine = spineIndex ?? _currentSpineIndex;
+    ParsedCfi? parsed;
+    if (spineIndex == null && trimmed.isNotEmpty) {
+      try {
+        parsed = EpubCfiBuilder.parse(trimmed);
+        final parsedSpine = EpubCfiBuilder.toSpineIndex(parsed);
+        if (parsedSpine != null &&
+            parsedSpine >= 0 &&
+            parsedSpine < _spineCount) {
+          targetSpine = parsedSpine;
+        }
+      } catch (_) {}
+    }
+    targetSpine = targetSpine.clamp(0, _spineCount - 1);
+
+    final doc = await _ensureChapterDocument(targetSpine);
+    if (!mounted) return;
+
+    var resolvedOffset = 0;
+    int? hlStart;
+    int? hlEnd;
+
+    final trimmedHighlight = highlightText?.trim() ?? '';
+    if (trimmedHighlight.isNotEmpty) {
+      final found = _findTextOffsetInDoc(
+        doc,
+        trimmedHighlight,
+        hintOffset: charOffset,
+      );
+      if (found != null) {
+        resolvedOffset = found.$1;
+        hlStart = found.$1;
+        hlEnd = found.$2;
+      } else if (charOffset != null) {
+        resolvedOffset = charOffset.clamp(0, doc.totalChars);
+      }
+    } else if (charOffset != null) {
+      resolvedOffset = charOffset.clamp(0, doc.totalChars);
+    } else if (trimmed.contains('!')) {
+      // Standard EPUB CFI (e.g. bookmark / note / WebView position): resolve
+      // its DOM node text and locate it in the native chapter document.
+      final snippet = await _extractCfiAnchorText(targetSpine, trimmed);
+      if (!mounted) return;
+      if (snippet != null && snippet.isNotEmpty) {
+        final found = _findTextOffsetInDoc(doc, snippet);
+        if (found != null) {
+          resolvedOffset = found.$1;
+        }
+      }
+    }
+
+    if (hlStart != null && hlEnd != null) {
+      _highlightSpineIndex = targetSpine;
+      _highlightStart = hlStart;
+      _highlightEnd = hlEnd;
+    }
+
+    _currentSpineIndex = targetSpine;
+    final paginator = _paginatorFor(targetSpine);
+    if (paginator != null && paginator.isExactComplete) {
+      _currentCharOffset = resolvedOffset;
+    } else if (doc.paragraphs.isNotEmpty) {
+      _currentCharOffset =
+          doc.paragraphs[doc.paragraphIndexForOffset(resolvedOffset)].startOffset;
+    } else {
+      _currentCharOffset = 0;
+    }
+    _rebuildCurrentSpread(animate: false);
+  }
+
+  Future<String?> _extractCfiAnchorText(int spineIndex, String cfi) async {
+    try {
+      final chapter = await _engine.readChapter(widget.bookRef, spineIndex);
+      if (chapter.rawMarkup.trim().isEmpty) return null;
+      final format = widget.bookRef.format ?? detectBookFormat(widget.bookRef.path);
+      final xmlDoc = XmlDoc.parseXhtmlOrHtml(
+        chapter.rawMarkup,
+        preferHtml: format == BookFormat.mobi,
+      );
+      final parsed = EpubCfiBuilder.parse(EpubCfiBuilder.collapse(cfi));
+      final segments = parsed.segments;
+      if (segments == null || segments.length < 2) return null;
+      final resolved = EpubCfiBuilder.resolveNode(
+        xmlDoc.documentElement,
+        segments.last,
+      );
+      final node = resolved.node;
+      if (node == null) return null;
+      final rawText = node.textContent.trim();
+      if (rawText.isEmpty) return null;
+      final start = (resolved.offset ?? 0).clamp(0, rawText.length);
+      final tail = rawText.substring(start).trim();
+      final candidate = tail.length >= 6 ? tail : rawText;
+      return candidate.length > 32 ? candidate.substring(0, 32) : candidate;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> goToPercentage(double fraction) async {
+    if (_spineCount <= 0) return;
+    final clamped = fraction.clamp(0.0, 0.9999);
+    final exactSpine = clamped * _spineCount;
+    final targetSpine = exactSpine.floor().clamp(0, _spineCount - 1);
+    final localFrac = (exactSpine - targetSpine).clamp(0.0, 0.999);
+
+    final doc = await _ensureChapterDocument(targetSpine);
+    if (!mounted) return;
+
+    var offset = (localFrac * doc.totalChars).round();
+    if (doc.paragraphs.isNotEmpty) {
+      offset = doc.paragraphs[doc.paragraphIndexForOffset(offset)].startOffset;
+    }
+
+    _currentSpineIndex = targetSpine;
+    _currentCharOffset = offset;
+    _rebuildCurrentSpread(animate: false);
+  }
+
+  Future<void> highlightTtsUnit(TtsSentenceUnit unit) async {
+    final targetSpine =
+        unit.spineIndex.clamp(0, math.max(0, _spineCount - 1)).toInt();
+    final doc = await _ensureChapterDocument(targetSpine);
+    if (!mounted) return;
+
+    final found = _findTextOffsetInDoc(
+      doc,
+      unit.text,
+      hintOffset: unit.charOffset,
+    );
+    final start =
+        (found?.$1 ?? unit.charOffset.clamp(0, doc.totalChars)).toInt();
+    final end =
+        (found?.$2 ?? math.min(start + unit.text.length, doc.totalChars))
+            .toInt();
+
+    _highlightSpineIndex = targetSpine;
+    _highlightStart = start;
+    _highlightEnd = end;
+
+    final needsJump = targetSpine != _currentSpineIndex ||
+        _currentSpread == null ||
+        start < _currentSpread!.startCharOffset ||
+        start >= _currentSpread!.endCharOffset;
+
+    if (needsJump) {
+      _currentSpineIndex = targetSpine;
+      final paraStart = doc.paragraphs.isEmpty
+          ? 0
+          : doc.paragraphs[doc.paragraphIndexForOffset(start)].startOffset;
+      _currentCharOffset = paraStart;
+      _rebuildCurrentSpread(animate: false);
+    } else {
+      setState(() {});
+    }
+  }
+
+  void clearHighlight() {
+    if (_highlightSpineIndex == null) return;
+    setState(() {
+      _highlightSpineIndex = null;
+      _highlightStart = null;
+      _highlightEnd = null;
+    });
+  }
+
+  (int, int)? _findTextOffsetInDoc(
+    NativeChapterDocument doc,
+    String needle, {
+    int? hintOffset,
+  }) {
+    if (needle.isEmpty || doc.paragraphs.isEmpty) return null;
+    final lowerNeedle = needle.toLowerCase();
+    final hintPara =
+        hintOffset != null ? doc.paragraphIndexForOffset(hintOffset) : 0;
+
+    // Search near hint first for O(1) TTS highlight alignment.
+    for (var delta = 0; delta < doc.paragraphs.length; delta++) {
+      for (final sign in delta == 0 ? const [0] : const [1, -1]) {
+        final idx = hintPara + sign * delta;
+        if (idx < 0 || idx >= doc.paragraphs.length) continue;
+        final p = doc.paragraphs[idx];
+        final hit = p.text.toLowerCase().indexOf(lowerNeedle);
+        if (hit >= 0) {
+          final start = p.startOffset + hit;
+          return (start, start + needle.length);
+        }
+      }
+    }
+    return null;
+  }
+
+  void updateStyle(BookStyle style) {
+    _style = style;
+    _paginators.clear();
+    _layoutSpec = null;
+    setState(() {});
+  }
+
+  void updateTheme({required Color backgroundColor, required Color textColor}) {
+    setState(() {
+      _bgColor = backgroundColor;
+      _fgColor = textColor;
+    });
+  }
+
+  void updatePageTurnStyle(PageTurn style) {
+    setState(() {
+      _pageTurnStyle = style;
+    });
+  }
+
+  String currentChapterPlainText() {
+    final doc = _chapterDocs[_currentSpineIndex];
+    if (doc == null) return '';
+    return doc.paragraphs.map((p) => p.text).join('\n');
+  }
+
+  String previousContent(int count) {
+    final doc = _chapterDocs[_currentSpineIndex];
+    if (doc == null || count <= 0) return '';
+    final full = currentChapterPlainText();
+    final end = _currentCharOffset.clamp(0, full.length);
+    final start = math.max(0, end - count);
+    return full.substring(start, end);
+  }
+
+  void _syncLayoutForSize(Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    final maxCols = _style.maxColumnCount;
+    final useTwoCols = maxCols == 2 ||
+        (maxCols == 0 && size.width >= _style.columnThreshold);
+    final columns = useTwoCols ? 2 : 1;
+
+    final sidePad = (_style.sideMargin * 4.0).clamp(16.0, 96.0);
+    final topPad = _style.topMargin.clamp(28.0, 140.0);
+    final bottomPad = _style.bottomMargin.clamp(28.0, 120.0);
+    const columnGap = 48.0;
+
+    final usableWidth = math.max(120.0, size.width - sidePad * 2);
+    final columnWidth =
+        columns == 2 ? (usableWidth - columnGap) / 2 : usableWidth;
+    final columnHeight = math.max(120.0, size.height - topPad - bottomPad);
+
+    String? fontFamily;
+    try {
+      fontFamily = Prefs().font.name;
+    } catch (_) {
+      fontFamily = null;
+    }
+    final nextSpec = NativePageLayoutSpec.fromBookStyle(
+      style: _style,
+      columnWidth: columnWidth,
+      columnHeight: columnHeight,
+      alignment: Prefs().textAlignment,
+      fontFamily: fontFamily,
+    );
+
+    final changed = _layoutSpec != nextSpec ||
+        _columnCount != columns ||
+        (size.width - _lastViewportWidth).abs() > 1 ||
+        (size.height - _lastViewportHeight).abs() > 1;
+
+    if (!changed) return;
+
+    _layoutSpec = nextSpec;
+    _columnCount = columns;
+    _lastViewportWidth = size.width;
+    _lastViewportHeight = size.height;
+    _bgPaginateTimer?.cancel();
+    _bgPaginateGeneration++;
+    _paginators.clear();
+
+    if (!_loading && _chapterDocs.containsKey(_currentSpineIndex)) {
+      _currentSpread = _buildSpreadAt(_currentSpineIndex, _currentCharOffset);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _emitRelocated();
+      });
+    }
+  }
+
+  void _handleTapUp(TapUpDetails details, Size size) {
+    final x = details.localPosition.dx;
+    final ratio = x / math.max(1.0, size.width);
+    if (ratio < 0.30) {
+      unawaited(prevPage());
+    } else if (ratio > 0.70) {
+      unawaited(nextPage());
+    } else {
+      widget.onToggleMenu?.call();
+    }
+  }
+
+  void _handleDragStart(DragStartDetails details) {
+    if (_loading || _currentSpread == null) return;
+    if (_pageTurnStyle == PageTurn.noAnimation) return;
+    _turnAnim.stop();
+    _transitionFromSpread = null;
+    _dragging = true;
+    _dragDeltaX = 0;
+    _dragDirection = 0;
+    _dragTargetSpread = null;
+  }
+
+  void _handleDragUpdate(DragUpdateDetails details) {
+    if (!_dragging || _currentSpread == null) return;
+    _dragDeltaX += details.delta.dx;
+    final nextDir = _dragDeltaX < 0 ? 1 : -1;
+    if (nextDir != _dragDirection) {
+      _dragDirection = nextDir;
+      _dragTargetSpread = _previewAdjacentSpread(nextDir);
+    }
+    setState(() {});
+  }
+
+  void _handleDragEnd(DragEndDetails details, double viewportWidth) {
+    if (!_dragging) return;
+    final velocity = details.primaryVelocity ?? 0;
+    final commitForward =
+        _dragDeltaX < -viewportWidth * 0.18 || velocity < -350;
+    final commitBackward =
+        _dragDeltaX > viewportWidth * 0.18 || velocity > 350;
+
+    setState(() {
+      _dragging = false;
+      _dragDeltaX = 0;
+      _dragTargetSpread = null;
+      _dragDirection = 0;
+    });
+
+    if (commitForward) {
+      unawaited(nextPage());
+    } else if (commitBackward) {
+      unawaited(prevPage());
+    }
+  }
+
+  _RenderedSpread? _previewAdjacentSpread(int direction) {
+    final spread = _currentSpread;
+    final doc = _chapterDocs[_currentSpineIndex];
+    if (spread == null || doc == null) return null;
+    if (direction > 0) {
+      if (spread.endCharOffset < doc.totalChars) {
+        return _buildSpreadAt(_currentSpineIndex, spread.endCharOffset);
+      }
+      if (_chapterDocs.containsKey(_currentSpineIndex + 1)) {
+        return _buildSpreadAt(_currentSpineIndex + 1, 0);
+      }
+      return null;
+    } else {
+      if (spread.startCharOffset > 0) {
+        return _buildSpreadBackward(_currentSpineIndex, spread.startCharOffset);
+      }
+      final prevDoc = _chapterDocs[_currentSpineIndex - 1];
+      if (prevDoc != null) {
+        return _buildSpreadBackward(_currentSpineIndex - 1, prevDoc.totalChars);
+      }
+      return null;
+    }
+  }
+
+  Widget _buildSpreadSurface(_RenderedSpread spread, Size viewportSize) {
+    final spec = _layoutSpec;
+    if (spec == null) return ColoredBox(color: _bgColor);
+
+    final sidePad = (_style.sideMargin * 4.0).clamp(16.0, 96.0);
+    final topPad = _style.topMargin.clamp(28.0, 140.0);
+    final bottomPad = _style.bottomMargin.clamp(28.0, 120.0);
+    const columnGap = 48.0;
+
+    final highlightRange = _highlightSpineIndex == spread.spineIndex &&
+            _highlightStart != null &&
+            _highlightEnd != null
+        ? (_highlightStart!, _highlightEnd!)
+        : null;
+
+    return RepaintBoundary(
+      child: ColoredBox(
+        color: _bgColor,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(sidePad, topPad, sidePad, bottomPad),
+          child: _columnCount == 2
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: spec.columnWidth,
+                      height: spec.columnHeight,
+                      child: _NativePageColumn(
+                        slice: spread.left,
+                        spec: spec,
+                        textColor: _fgColor,
+                        highlightRange: highlightRange,
+                      ),
+                    ),
+                    const SizedBox(width: columnGap),
+                    SizedBox(
+                      width: spec.columnWidth,
+                      height: spec.columnHeight,
+                      child: spread.right != null
+                          ? _NativePageColumn(
+                              slice: spread.right!,
+                              spec: spec,
+                              textColor: _fgColor,
+                              highlightRange: highlightRange,
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                )
+              : SizedBox(
+                  width: spec.columnWidth,
+                  height: spec.columnHeight,
+                  child: _NativePageColumn(
+                    slice: spread.left,
+                    spec: spec,
+                    textColor: _fgColor,
+                    highlightRange: highlightRange,
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAnimatedPages(Size size) {
+    final current = _currentSpread;
+    if (current == null) return ColoredBox(color: _bgColor);
+
+    if (_dragging && _dragTargetSpread != null) {
+      final t = (_dragDeltaX.abs() / math.max(1.0, size.width)).clamp(0.0, 1.0);
+      return _composeTransition(
+        size: size,
+        outgoing: current,
+        incoming: _dragTargetSpread!,
+        direction: _dragDirection,
+        progress: t,
+      );
+    }
+
+    final from = _transitionFromSpread;
+    if (from != null && _turnAnim.isAnimating) {
+      return AnimatedBuilder(
+        animation: _turnAnim,
+        builder: (context, _) {
+          final t = Curves.easeOutCubic.transform(_turnAnim.value);
+          return _composeTransition(
+            size: size,
+            outgoing: from,
+            incoming: current,
+            direction: _transitionDirection,
+            progress: t,
+          );
+        },
+      );
+    }
+
+    return _buildSpreadSurface(current, size);
+  }
+
+  Widget _composeTransition({
+    required Size size,
+    required _RenderedSpread outgoing,
+    required _RenderedSpread incoming,
+    required int direction,
+    required double progress,
+  }) {
+    final w = size.width;
+    final outgoingWidget = _buildSpreadSurface(outgoing, size);
+    final incomingWidget = _buildSpreadSurface(incoming, size);
+
+    if (_pageTurnStyle == PageTurn.cover || _pageTurnStyle == PageTurn.curl) {
+      if (direction > 0) {
+        // Outgoing slides left off screen, revealing stationary incoming underneath.
+        final dx = -w * progress;
+        return Stack(
+          children: [
+            Positioned.fill(child: incomingWidget),
+            Positioned.fill(
+              child: Transform.translate(
+                offset: Offset(dx, 0),
+                child: DecoratedBox(
+                  position: DecorationPosition.foreground,
+                  decoration: BoxDecoration(
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.22 * (1 - progress)),
+                        blurRadius: 18,
+                        offset: const Offset(6, 0),
+                      ),
+                    ],
+                  ),
+                  child: outgoingWidget,
+                ),
+              ),
+            ),
+          ],
+        );
+      } else {
+        // Incoming slides in from left over stationary outgoing.
+        final dx = -w * (1 - progress);
+        return Stack(
+          children: [
+            Positioned.fill(child: outgoingWidget),
+            Positioned.fill(
+              child: Transform.translate(
+                offset: Offset(dx, 0),
+                child: DecoratedBox(
+                  position: DecorationPosition.foreground,
+                  decoration: BoxDecoration(
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.22 * (1 - progress)),
+                        blurRadius: 18,
+                        offset: const Offset(6, 0),
+                      ),
+                    ],
+                  ),
+                  child: incomingWidget,
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+    }
+
+    // Default: crisp 60/120fps slide transition.
+    final outDx = -direction * w * progress;
+    final inDx = direction * w * (1 - progress);
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: Transform.translate(
+            offset: Offset(inDx, 0),
+            child: incomingWidget,
+          ),
+        ),
+        Positioned.fill(
+          child: Transform.translate(
+            offset: Offset(outDx, 0),
+            child: outgoingWidget,
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_errorMessage != null) {
+      return ColoredBox(
+        color: _bgColor,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text(
+              _errorMessage!,
+              style: TextStyle(color: _fgColor),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = Size(constraints.maxWidth, constraints.maxHeight);
+        _syncLayoutForSize(size);
+
+        if (_loading || _currentSpread == null) {
+          return ColoredBox(color: _bgColor);
+        }
+
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (details) => _handleTapUp(details, size),
+          onHorizontalDragStart: _handleDragStart,
+          onHorizontalDragUpdate: _handleDragUpdate,
+          onHorizontalDragEnd: (details) => _handleDragEnd(details, size.width),
+          child: ClipRect(
+            child: SizedBox.expand(
+              child: _buildAnimatedPages(size),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _NativePageColumn extends StatelessWidget {
+  const _NativePageColumn({
+    required this.slice,
+    required this.spec,
+    required this.textColor,
+    this.highlightRange,
+  });
+
+  final NativePageSlice slice;
+  final NativePageLayoutSpec spec;
+  final Color textColor;
+  final (int, int)? highlightRange;
+
+  @override
+  Widget build(BuildContext context) {
+    final bodyStyle = spec.bodyStyle(textColor);
+    final headingStyle = spec.headingStyle(textColor);
+    final highlightBg = Theme.of(context).colorScheme.primary.withValues(alpha: 0.24);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < slice.segments.length; i++)
+          _buildSegment(
+            slice.segments[i],
+            bodyStyle: bodyStyle,
+            headingStyle: headingStyle,
+            highlightBg: highlightBg,
+            isLast: i == slice.segments.length - 1,
+          ),
+      ],
+    );
+  }
+
+  Widget _buildSegment(
+    NativePageSegment seg, {
+    required TextStyle bodyStyle,
+    required TextStyle headingStyle,
+    required Color highlightBg,
+    required bool isLast,
+  }) {
+    final indent = (!seg.isHeading && seg.isParagraphStart && spec.indentChars >= 0.5)
+        ? '\u3000' * spec.indentChars.round()
+        : '';
+    final baseStyle = seg.isHeading ? headingStyle : bodyStyle;
+    final bottomSpace = (isLast || !seg.isParagraphEnd)
+        ? 0.0
+        : (seg.isHeading
+            ? math.max(spec.paragraphSpacing, spec.fontSize * 0.9)
+            : spec.paragraphSpacing);
+
+    final hl = highlightRange;
+    final InlineSpan span;
+    if (hl != null && hl.$2 > seg.globalStart && hl.$1 < seg.globalEnd) {
+      final localStart = (hl.$1 - seg.globalStart).clamp(0, seg.text.length);
+      final localEnd = (hl.$2 - seg.globalStart).clamp(localStart, seg.text.length);
+      span = TextSpan(
+        style: baseStyle,
+        children: [
+          if (indent.isNotEmpty) TextSpan(text: indent),
+          if (localStart > 0) TextSpan(text: seg.text.substring(0, localStart)),
+          if (localEnd > localStart)
+            TextSpan(
+              text: seg.text.substring(localStart, localEnd),
+              style: baseStyle.copyWith(backgroundColor: highlightBg),
+            ),
+          if (localEnd < seg.text.length)
+            TextSpan(text: seg.text.substring(localEnd)),
+        ],
+      );
+    } else {
+      span = TextSpan(
+        text: '$indent${seg.text}',
+        style: baseStyle,
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomSpace),
+      child: RichText(
+        text: span,
+        textAlign: seg.isHeading ? TextAlign.left : spec.textAlign,
+      ),
+    );
+  }
+}

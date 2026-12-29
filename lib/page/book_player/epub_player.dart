@@ -19,6 +19,7 @@ import 'package:anx_reader/models/reading_rules.dart';
 import 'package:anx_reader/models/search_result_model.dart';
 import 'package:anx_reader/models/toc_item.dart';
 import 'package:anx_reader/page/book_player/image_viewer.dart';
+import 'package:anx_reader/page/book_player/native_reader/native_book_reader_view.dart';
 import 'package:anx_reader/page/book_player/reading_info_bar.dart';
 import 'package:anx_reader/page/home_page.dart';
 import 'package:anx_reader/page/reading_page.dart';
@@ -27,6 +28,7 @@ import 'package:anx_reader/providers/book_toc.dart';
 import 'package:anx_reader/providers/bookmark.dart';
 import 'package:anx_reader/providers/chapter_content_bridge.dart';
 import 'package:anx_reader/providers/current_reading.dart';
+import 'package:anx_reader/service/book_content/book_content.dart';
 import 'package:anx_reader/service/reader_bridge/typed_reader_bridge.dart';
 import 'package:anx_reader/providers/toc_search.dart';
 import 'package:anx_reader/service/book_player/book_player_server.dart';
@@ -82,9 +84,16 @@ class EpubPlayer extends ConsumerStatefulWidget {
 
 class EpubPlayerState extends ConsumerState<EpubPlayer>
     with TickerProviderStateMixin {
-  late EpubWebViewController webViewController;
+  EpubWebViewController? webViewController;
   TypedReaderBridge? _bridge;
   TypedReaderBridge? get readerBridge => _bridge;
+  bool _useNativeRenderer = false;
+  BookRef? _nativeBookRef;
+  final NativeBookReaderController _nativeController =
+      NativeBookReaderController();
+  StreamSubscription<BookSearchProgress>? _nativeSearchSub;
+  final Map<String, ({int spineIndex, int charOffset, String matchText})>
+      _nativeSearchHits = {};
   late ContextMenu contextMenu;
   String cfi = '';
   double percentage = 0.0;
@@ -145,21 +154,37 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
 
   void prevPage() {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      unawaited(_nativeController.prevPage());
+      return;
+    }
     _send(_bridge?.prevPage());
   }
 
   void nextPage() {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      unawaited(_nativeController.nextPage());
+      return;
+    }
     _send(_bridge?.nextPage());
   }
 
   void prevChapter() {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      unawaited(_nativeController.prevChapter());
+      return;
+    }
     _send(_bridge?.prevSection());
   }
 
   void nextChapter() {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      unawaited(_nativeController.nextChapter());
+      return;
+    }
     _send(_bridge?.nextSection());
   }
 
@@ -169,6 +194,10 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
 
   Future<void> goToPercentage(double value) async {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      await _nativeController.goToPercentage(value);
+      return;
+    }
     await _bridge?.goToPercentage(value);
   }
 
@@ -194,6 +223,15 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
     textColor = readTheme.textColor;
     backgroundColor = readTheme.backgroundColor;
 
+    if (_useNativeRenderer) {
+      _nativeController.updateTheme(
+        backgroundColor: Color(int.parse('0x${readTheme.backgroundColor}')),
+        textColor: Color(int.parse('0x${readTheme.textColor}')),
+      );
+      setState(() {});
+      return;
+    }
+
     String bc = convertDartColorToJs(readTheme.backgroundColor);
     String tc = convertDartColorToJs(readTheme.textColor);
 
@@ -203,6 +241,10 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
   }
 
   void changeStyle(BookStyle? bookStyle) {
+    if (_useNativeRenderer) {
+      _nativeController.updateStyle(bookStyle ?? Prefs().bookStyle);
+      return;
+    }
     styleTimer?.cancel();
     String bgimgUrl = Prefs().bgimg.getEffectiveUrl(
           isDarkMode: isDarkMode,
@@ -269,20 +311,48 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
   }
 
   void changeFont(FontModel font) {
+    if (_useNativeRenderer) {
+      _nativeController.updateStyle(Prefs().bookStyle);
+      return;
+    }
     _send(_bridge?.changeStyle({'fontName': font.name, 'fontPath': font.path}));
   }
 
   void changePageTurnStyle(PageTurn pageTurnStyle) {
+    if (_useNativeRenderer) {
+      _nativeController.updatePageTurnStyle(pageTurnStyle);
+      return;
+    }
     _send(_bridge?.changeStyle({'pageTurnStyle': pageTurnStyle.name}));
   }
 
   void goToHref(String href) {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      unawaited(_nativeController.goToHref(href));
+      return;
+    }
     _send(_bridge?.goToHref(href));
   }
 
   void goToCfi(String cfi) {
     _pauseTtsFollowingIfActive();
+    if (_useNativeRenderer) {
+      final hit = _nativeSearchHits[cfi];
+      if (hit != null) {
+        unawaited(
+          _nativeController.goToCfi(
+            cfi,
+            spineIndex: hit.spineIndex,
+            charOffset: hit.charOffset,
+            highlightText: hit.matchText,
+          ),
+        );
+      } else {
+        unawaited(_nativeController.goToCfi(cfi));
+      }
+      return;
+    }
     _send(_bridge?.goToCfi(cfi));
   }
 
@@ -318,7 +388,14 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
 
   void clearSearch() {
     _searchGeneration++;
+    unawaited(_nativeSearchSub?.cancel());
+    _nativeSearchSub = null;
+    _nativeSearchHits.clear();
     ref.read(tocSearchProvider.notifier).clear();
+    if (_useNativeRenderer) {
+      _nativeController.clearHighlight();
+      return;
+    }
     _clearSearchHighlights();
   }
 
@@ -334,6 +411,73 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
   Future<void> runAiBookSearch(String keyword) => _startReaderSearch(keyword);
 
   Future<void> _startReaderSearch(String query) async {
+    if (_useNativeRenderer && _nativeBookRef != null) {
+      final generation = ++_searchGeneration;
+      await _nativeSearchSub?.cancel();
+      _nativeSearchSub = null;
+      _nativeSearchHits.clear();
+      final searchNotifier = ref.read(tocSearchProvider.notifier);
+      searchNotifier.start(query);
+
+      final completer = Completer<void>();
+      _nativeSearchSub = sharedBookContentEngine
+          .search(
+            _nativeBookRef!,
+            query,
+            options: const SearchOptions(
+              maxResults: 100,
+              maxSnippetsPerChapter: 20,
+            ),
+          )
+          .listen(
+            (event) {
+              if (!mounted || generation != _searchGeneration) return;
+              final chapter = event.chapterResult;
+              if (chapter != null && chapter.matches.isNotEmpty) {
+                for (final m in chapter.matches) {
+                  _nativeSearchHits[m.cfi] = (
+                    spineIndex: m.spineIndex,
+                    charOffset: m.charOffset,
+                    matchText: m.match,
+                  );
+                }
+                searchNotifier.addResult(
+                  SearchResultModel(
+                    label: chapter.chapterTitle,
+                    cfi: chapter.chapterCfi,
+                    subitems: chapter.matches
+                        .map(
+                          (m) => SearchResultSubitemModel(
+                            cfi: m.cfi,
+                            pre: m.pre,
+                            match: m.match,
+                            post: m.post,
+                          ),
+                        )
+                        .toList(),
+                  ),
+                );
+              }
+              searchNotifier.updateProgress(event.progress);
+            },
+            onError: (Object error) {
+              if (mounted && generation == _searchGeneration) {
+                AnxLog.warning('Native reader search failed: $error');
+                searchNotifier.updateProgress(1.0);
+              }
+              if (!completer.isCompleted) completer.complete();
+            },
+            onDone: () {
+              if (mounted && generation == _searchGeneration) {
+                searchNotifier.updateProgress(1.0);
+              }
+              if (!completer.isCompleted) completer.complete();
+            },
+            cancelOnError: true,
+          );
+      return completer.future;
+    }
+
     final bridge = _bridge;
     final generation = ++_searchGeneration;
     if (bridge == null || !_isCurrentBridge(bridge)) {
@@ -424,11 +568,19 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
     _send(_bridge?.refreshToc());
   }
 
-  Future<String> theChapterContent() async =>
-      await _bridge?.theChapterContent() ?? '';
+  Future<String> theChapterContent() async {
+    if (_useNativeRenderer) {
+      return _nativeController.currentChapterPlainText();
+    }
+    return await _bridge?.theChapterContent() ?? '';
+  }
 
-  Future<String> previousContent(int count) async =>
-      await _bridge?.previousContent(count) ?? '';
+  Future<String> previousContent(int count) async {
+    if (_useNativeRenderer) {
+      return _nativeController.previousContent(count);
+    }
+    return await _bridge?.previousContent(count) ?? '';
+  }
 
   String _normalizeChapterContent(String? content, int? maxCharacters) {
     if (content == null || content.isEmpty) {
@@ -963,6 +1115,32 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
   }
 
   Future<void> _handlePointerEvents(PointerEvent event) async {
+    if (_useNativeRenderer) {
+      if (Prefs().pageTurnStyle == PageTurn.scroll ||
+          Prefs().keyboardShortcutTurnPage) {
+        return;
+      }
+      if (event is PointerScrollEvent) {
+        _accumulatedScrollDelta += event.scrollDelta.dy;
+        _scrollDebounceTimer?.cancel();
+        _scrollDebounceTimer = Timer(const Duration(milliseconds: 60), () {
+          if (!mounted) {
+            _accumulatedScrollDelta = 0;
+            return;
+          }
+          if (_accumulatedScrollDelta.abs() >= _scrollThreshold) {
+            if (_accumulatedScrollDelta > 0) {
+              nextPage();
+            } else {
+              prevPage();
+            }
+          }
+          _accumulatedScrollDelta = 0;
+        });
+      }
+      return;
+    }
+
     final bridge = _bridge;
     if (bridge == null) return;
     try {
@@ -1002,6 +1180,44 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
   void initState() {
     book = widget.book;
     getThemeColor();
+
+    final nativeFormat = Prefs().useNativeBookEngine
+        ? detectSupportedNativeBookFormat(widget.book.fileFullPath)
+        : null;
+    if (nativeFormat != null) {
+      _useNativeRenderer = true;
+      _nativeBookRef = BookRef(
+        path: widget.book.fileFullPath,
+        format: nativeFormat,
+        cacheKey: '${widget.book.id}:${widget.book.fileFullPath}',
+      );
+      _ttsHighlightSinkToken = TtsPlaybackCoordinator.instance
+          .attachHighlightSink(
+        _NativeTtsHighlightSink(_nativeController),
+        bookId: widget.book.id,
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_useNativeRenderer) return;
+        ref.read(chapterContentBridgeProvider.notifier).state =
+            ChapterContentHandlers(
+          fetchCurrentChapter: ({int? maxCharacters}) async =>
+              _normalizeChapterContent(
+            _nativeController.currentChapterPlainText(),
+            maxCharacters,
+          ),
+          fetchChapterByHref: (href, {int? maxCharacters}) async {
+            final bookRef = _nativeBookRef;
+            if (bookRef == null) return '';
+            final text = await sharedBookContentEngine.readChapterByHref(
+              bookRef,
+              href,
+              maxChars: maxCharacters,
+            );
+            return _normalizeChapterContent(text, maxCharacters);
+          },
+        );
+      });
+    }
 
     contextMenu = ContextMenu(
       settings: ContextMenuSettings(hideDefaultSystemContextMenuItems: true),
@@ -1049,6 +1265,8 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
     styleTimer?.cancel();
     _translationTimer?.cancel();
     _scrollDebounceTimer?.cancel();
+    unawaited(_nativeSearchSub?.cancel());
+    _nativeSearchSub = null;
     _animationController?.dispose();
     if (_ttsHighlightSinkToken != null) {
       TtsPlaybackCoordinator.instance
@@ -1211,6 +1429,61 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
     );
   }
 
+  Widget _buildNativeReader(BuildContext context, String initialCfi) {
+    final bg = Color(int.parse('0x${backgroundColor ?? 'ffffffff'}'));
+    final fg = Color(int.parse('0x${textColor ?? 'ff000000'}'));
+    return SizedBox.expand(
+      child: NativeBookReaderView(
+        bookRef: _nativeBookRef!,
+        controller: _nativeController,
+        backgroundColor: bg,
+        textColor: fg,
+        bookStyle: Prefs().bookStyle,
+        pageTurnStyle: Prefs().pageTurnStyle,
+        initialCfi: initialCfi,
+        initialPercentage: widget.book.readingPercentage,
+        onTocLoaded: (toc) {
+          if (!mounted) return;
+          ref.read(bookTocProvider.notifier).setToc(toc);
+        },
+        onRelocated: (location) {
+          if (!mounted) return;
+          cfi = location.cfi;
+          percentage = location.bookPercentage;
+          chapterTitle = location.chapterTitle;
+          chapterHref = location.chapterHref;
+          chapterCurrentPage = location.chapterCurrentPage;
+          chapterTotalPages = location.chapterTotalPages;
+          ref.read(currentReadingProvider.notifier).update(
+                cfi: cfi,
+                percentage: percentage,
+                chapterTitle: chapterTitle,
+                chapterHref: chapterHref,
+                chapterCurrentPage: chapterCurrentPage,
+                chapterTotalPages: chapterTotalPages,
+              );
+          setState(() {});
+        },
+        onToggleMenu: () {
+          widget.showOrHideAppBarAndBottomBar(true);
+        },
+        onLoadEnd: () {
+          widget.onLoadEnd();
+        },
+        onError: (error) {
+          AnxLog.warning(
+            'NativeBookReaderView failed for book=${widget.book.id}, '
+            'falling back to WebView: $error',
+          );
+          if (!mounted) return;
+          setState(() {
+            _useNativeRenderer = false;
+          });
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     String uri = Uri.encodeComponent(widget.book.fileFullPath);
@@ -1225,7 +1498,10 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
         resizeToAvoidBottomInset: false,
         body: Stack(
           children: [
-            buildWebviewWithIOSWorkaround(context, url, initialCfi),
+            if (_useNativeRenderer && _nativeBookRef != null)
+              _buildNativeReader(context, initialCfi)
+            else
+              buildWebviewWithIOSWorkaround(context, url, initialCfi),
             readingInfoWidget(),
             if (showHistory) _buildHistoryCapsule(),
             if (Prefs().openBookAnimation)
@@ -1242,5 +1518,38 @@ class EpubPlayerState extends ConsumerState<EpubPlayer>
         ),
       ),
     );
+  }
+}
+
+class _NativeTtsHighlightSink implements TtsHighlightSink {
+  _NativeTtsHighlightSink(this._controller);
+
+  final NativeBookReaderController _controller;
+
+  @override
+  Future<void> highlightBestEffort(
+    TtsSentenceUnit unit, {
+    bool scrollIntoView = false,
+    bool pushHistory = false,
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    if (!_controller.isAttached) return;
+    await _controller.highlightTtsUnit(unit);
+  }
+
+  @override
+  Future<void> locateAndHighlight(
+    TtsSentenceUnit unit, {
+    bool pushHistory = true,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    if (!_controller.isAttached) return;
+    await _controller.highlightTtsUnit(unit);
+  }
+
+  @override
+  Future<void> clearHighlight() async {
+    if (!_controller.isAttached) return;
+    _controller.clearHighlight();
   }
 }
